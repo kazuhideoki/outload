@@ -55,6 +55,7 @@ name = "policy-fixture"
 [tasks.build]
 cpu = 180
 lane = "build"
+exclude = [".*"]
 command = ["python3", "task.py"]
 outputs = ["report"]
 [tasks.sleep]
@@ -75,6 +76,8 @@ command = ["sleep", "120"]
             assert (dest / "report").read_text() == value
             jid = result.stdout.splitlines()[0]
             assert json.loads(run("status", jid).stdout)["cpu"] == 150
+        rejected = run("run", "build", "--dest", str(dest), check=False)
+        assert rejected.returncode != 0 and not rejected.stdout.strip()
         stats = json.loads(run("stats", "build").stdout)
         assert stats["summary"][0]["samples"] >= 2
         recent = stats["recent"][0]
