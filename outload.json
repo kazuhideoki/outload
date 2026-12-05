@@ -1,9 +1,0 @@
-{
-  "tasks": {
-    "example": {
-      "command": ["cp", "README.md", "report.md"],
-      "inputs": ["README.md"],
-      "outputs": ["report.md"]
-    }
-  }
-}

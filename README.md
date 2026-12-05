@@ -1,79 +1,71 @@
 # outload
 
-Run a repository task on another Mac and collect the result later. All participating repositories on a worker account share a slot budget. The client snapshots the selected files, so editing a waiting job's source or disconnecting the client does not change its input.
+Run repository tasks on another Mac. Repositories on the same worker account share a CPU budget and queue. Your client freezes the input before upload, so you can edit the checkout, disconnect, or collect the result later.
 
 ## Quick start
 
-Both Macs need Python 3.11 or newer. Configure an SSH host alias with key-based access to your worker. The remote account must be able to run `python3` and your project's build tools in a noninteractive SSH session.
-
-From the outload checkout, put the executable on your PATH and install the worker:
+Both Macs need Python 3.11+ and SSH access. Put this checkout's executable on the requesting Mac's PATH, install the worker, then register your usual destination:
 
 ```sh
 mkdir -p ~/.local/bin
 ln -s "$PWD/outload" ~/.local/bin/outload
 export PATH="$HOME/.local/bin:$PATH"
-outload setup build-mac --capacity 3
+outload setup build-mac
+outload register build-mac
+outload run example --dest ./example-result
+outload stats example
 ```
 
-Setup installs the worker under `~/.outload/bin`. Running setup again updates it and sets the scheduling policy. The scheduler starts on demand and exits when the queue is empty. Use the same SSH account for all repositories that should share a budget.
+Setup captures the worker account's login-shell PATH for task commands. It defaults to 100 CPU units per logical CPU. For example, `outload setup build-mac --cpu-budget 800` reserves at most eight cores' worth of estimated CPU for outload. Set `--host other-mac` on a single request to override the registered default. Saved jobs always use their original destination. Use `--host local` explicitly for local testing.
 
-To try the complete loop, run these commands in the outload checkout. Its example task copies README.md to a declared artifact.
+## Add a task
 
-```sh
-job=$(outload submit example --host build-mac)
-outload wait "$job"
-outload logs "$job"
-outload receive "$job" ./example-result
+Create `outload.toml` in the directory where you run the CLI:
+
+```toml
+[project]
+name = "my-service"
+
+[tasks.test]
+command = ["cargo", "test", "--locked"]
+cpu = 250  # Expected average usage: about 2.5 busy cores
+lane = "rust"
+exclude = ["private-fixtures"]
+
+[tasks.coverage]
+command = ["./scripts/coverage"]
+lane = "rust"
+outputs = ["reports"]
 ```
 
-## Add a repository
+Run `outload run test` from a shell or Make recipe. A worker task receives `OUTLOAD_EXECUTING=1` so a wrapper can select its local recipe. Nested submissions are rejected. Command arrays execute directly in the lane workspace.
 
-Place an `outload.json` in the directory where you will submit tasks:
+**Inputs.** By default Git selects tracked and nonignored untracked files. Their current on-disk contents include uncommitted edits and omit deletions. The automatic selection skips Git metadata, dependency caches named `target` or `node_modules`, client state named `.outload`, and names beginning with `.env`. Use task-level `exclude` patterns for other private files. Relative links inside the checkout are preserved. External or absolute symlinks are rejected. Set `inputs = ["src", "Makefile"]` for an explicit file/directory allowlist. This mode includes hidden and Git-ignored descendants unless excluded. Submodules require explicit input selection.
 
-```json
-{
-  "tasks": {
-    "test": {
-      "command": ["make", "test"],
-      "inputs": ["Makefile", "src", "tests"],
-      "exclude": ["*.env", "tests/private"],
-      "outputs": ["reports"],
-      "slots": 2,
-      "lane": "build"
-    }
-  }
-}
-```
+**Workspace.** Jobs with the same requesting hostname, checkout path and lane share a stable worker directory and execute serially. A lane defaults to the task name. Before each command, outload refreshes source files and removes stale inputs and generated files, preserving unchanged file mtimes and existing real directories named `target` and `node_modules` in retained source directories. Package installation and lockfile validation remain your command's responsibility. Use `OUTLOAD_CACHE` for additional persistent files.
 
-- **command** is an argument array executed in a fresh directory containing the frozen inputs. For a pipeline or a multi-step build, reference a repository script in the input list.
-- **inputs** lists literal relative files and directories, including any required untracked files. Directory entries include hidden files. Explicitly exclude credentials and private data. Exclude patterns use Python's case-sensitive fnmatch against repository-relative paths. Git metadata is skipped and symbolic links are rejected.
-- **outputs** lists relative files or directories to return. An empty list is valid. Missing declared outputs fail a successful command; after command failure any available outputs are collected. Read the log for collection errors.
-- **slots** defaults to 1. A worker reserves the smaller of the request and its capacity. This controls concurrent admission; use the task's own options to limit compiler or test parallelism.
-- **lane** defaults to the task name. Tasks sharing the same submitting hostname, checkout path, and lane run serially. They can reuse a persistent directory via `OUTLOAD_CACHE`; their source and output directories are fresh for every job. Commands receive `OUTLOAD_JOB_ID` as well.
+**Budget.** Set `cpu` to an initial estimate; the default is 100. A job reserves at most the worker's entire budget. Outload starts the first eligible job on an idle worker. Additional starts must fit the remaining budget and pass the pressure checks. macOS memory pressure protection is on by default. Optional `--min-free-gib` and `--max-load` setup thresholds apply to additional starts as well. A blocked job can be bypassed for up to 30 seconds. A task's own build flags control its internal parallelism.
 
-## Operate and recover
+**Measurements.** `outload stats TASK` shows the project's mean and maximum measured CPU and its 100 most recent jobs on the selected worker. Omit TASK for all projects. One fully occupied core measures 100. The worker measures CPU seconds of the reaped command and its accounted children, divided by command wall time, multiplied by 100. Upload, queueing and artifact packaging are outside that interval. History includes the requested estimate and terminal state; use comparable successful jobs to tune the TOML value. Reservations change when you edit the task definition.
+
+## Commands and recovery
 
 | Command | Behavior |
 | --- | --- |
-| `submit TASK --host HOST` | Prints the job ID after freezing inputs and before uploading. Runs independently after acceptance. |
-| `status ID` | Reports state, timestamps, input digest and byte count, preparation and transfer timing, and the latest receipt. |
-| `wait ID` | Waits for completion and returns the command's exit status. Ctrl-C stops the client wait. |
-| `resume ID` | Checks the original host and uploads the saved snapshot only if the job is absent. The same ID and input resolve to the same job. Use this after an upload interruption or a missing acknowledgment. |
-| `logs ID` | Prints the worker's combined stdout and stderr so far, including failures. |
-| `receive ID NEW_DIRECTORY` | Retrieves and verifies the ZIP entries before publishing a result directory. Retry after interruption or collect another copy to a new directory. |
+| `register HOST` | Save the default destination on this client. |
+| `run TASK [--dest DIR]` | Submit, wait, print logs, and receive declared outputs. The default destination is the client job's artifacts directory. |
+| `submit TASK` | Print the job ID after snapshotting and before sending. |
+| `status ID` | Show state, worker, reservation, timestamps, input digest and transfer information. |
+| `wait ID` | Return the task's exit code. Interrupting the wait leaves the job running. |
+| `logs ID` | Print the worker's combined stdout and stderr so far. |
+| `cancel ID` | Cancel a queued job or request termination of the running command's process group. Wait returns 130 for cancellation. |
+| `resume ID` | Check the original host and resend the saved input only if the job is absent. |
+| `receive ID NEW_DIR` | Download and verify the archive, then publish the directory. Retry a failed transfer with the same ID. |
 
-States are `queued`, `running`, `succeeded`, `failed`, and `interrupted`. After a worker shutdown the next request wakes the scheduler. A previously running task whose runner disappeared is marked interrupted; submit a new job to explicitly repeat it. Receipts, inputs, logs, caches, and results persist under `~/.outload`; this version has no automatic retention period. The local client and test worker state location can be overridden with `OUTLOAD_HOME`.
+A lost acceptance response does not require a new submission. After a worker restart the next request wakes the scheduler; a lost runner is recorded as interrupted. Use trusted commands and SSH accounts. Worker files and history persist under `~/.outload`; there is no automatic retention deadline.
 
-The oldest eligible job gets capacity first. Younger jobs can use spare slots or independent lanes while an older job is blocked. After 30 seconds of waiting, a blocked job holds back younger jobs until it can start. To delay launches when the worker is busy outside outload, configure optional host thresholds:
-
-```sh
-outload setup build-mac --capacity 3 --min-free-gib 10 --max-load 8 --pause-on-memory-pressure
-```
-
-These options gate new starts based on available disk, one-minute load average, and macOS memory pressure respectively. Omitted thresholds are disabled. Already running commands continue. A busy or unreachable worker never falls back to the requesting Mac.
+Existing `outload.json` tasks and receipts are supported. TOML takes precedence. Legacy `slots` and `--capacity` values count whole cores (100 units each). Drain active jobs before upgrading a legacy worker with setup; prior jobs have no retrospective CPU measurements.
 
 ## Verification
 
-Run `python3 tests/acceptance.py` for an isolated local run. Use `python3 tests/acceptance.py --host build-mac` on a test worker to exercise SSH, two repositories, shared capacity, lane exclusion, immutable inputs, failed jobs, and recovery after a lost acknowledgment or truncated result transfer. The SSH acceptance test installs the worker and configures its capacity to three.
-
-Outload executes commands as the selected worker account. Use it with trusted repositories and trusted clients. See the [design notes (日本語)](docs/design.md) for the integration boundary and transport decision.
+Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).

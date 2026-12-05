@@ -1,0 +1,8 @@
+[project]
+name = "outload"
+
+[tasks.example]
+command = ["cp", "README.md", "report.md"]
+inputs = ["README.md"]
+outputs = ["report.md"]
+cpu = 100

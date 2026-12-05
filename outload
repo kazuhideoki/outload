@@ -9,18 +9,22 @@ import os
 from pathlib import Path
 import re
 import shlex
+import resource
 import shutil
+import signal
+import stat
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 import zipfile
 
 ROOT = Path(os.environ.get("OUTLOAD_HOME", Path.home() / ".outload")).resolve()
 SCRIPT = Path(__file__).resolve()
-TERMINAL = {"succeeded", "failed", "interrupted"}
+TERMINAL = {"succeeded", "failed", "interrupted", "cancelled"}
 
 
 def save(path, value):
@@ -57,17 +61,31 @@ def strings(items):
     return items
 
 
-def pack(z, base, names, prefix="", exclude=(), missing_ok=False):
+def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False):
     seen = set()
 
     def add(path):
         name = path.relative_to(base).as_posix()
-        if name in seen or ".git" in Path(name).parts or any(fnmatch.fnmatchcase(name, pat) for pat in exclude):
+        ancestors = [name, *(str(p) for p in Path(name).parents)]
+        if name in seen or ".git" in Path(name).parts or any(
+            fnmatch.fnmatchcase(part, pat) for pat in exclude for part in ancestors
+        ):
             return
         seen.add(name)
+        if path.is_symlink() and prefix:
+            target = os.readlink(path)
+            if os.path.isabs(target) or not path.resolve().is_relative_to(base):
+                raise ValueError(f"external symlink: {name}")
+            entry = zipfile.ZipInfo(prefix + name)
+            entry.create_system = 3
+            entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+            z.writestr(entry, os.fsencode(target))
+            return
         if path.is_symlink() or not path.resolve().is_relative_to(base):
             raise ValueError(f"symlink or external path: {name}")
         if path.is_dir():
+            if git_inputs:
+                raise ValueError(f"select submodule inputs explicitly: {name}")
             z.writestr(prefix + name + "/", b"")
             for child in sorted(path.iterdir()):
                 add(child)
@@ -88,6 +106,15 @@ def unpack(z, dest, prefix=""):
         if not entry.filename.startswith(prefix):
             continue
         path = dest / rel(entry.filename[len(prefix):].rstrip("/"))
+        if any(parent.is_symlink() for parent in path.parents if parent.is_relative_to(dest)):
+            raise ValueError("symlink ancestor in archive")
+        if stat.S_ISLNK(entry.external_attr >> 16):
+            target = os.fsdecode(z.read(entry))
+            if not prefix or os.path.isabs(target) or not (path.parent / target).resolve().is_relative_to(dest):
+                raise ValueError("unsafe archive symlink")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(target)
+            continue
         if entry.is_dir():
             path.mkdir(parents=True, exist_ok=True)
             continue
@@ -97,11 +124,54 @@ def unpack(z, dest, prefix=""):
         path.chmod(0o700 if entry.external_attr >> 16 & 0o100 else 0o600)
 
 
+def discard(path):
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path)
+
+
+def refresh(source, work):
+    """Mirror source into the stable lane, keeping dependency caches and unchanged mtimes."""
+    if work.is_symlink():
+        raise ValueError("workspace must be a real directory")
+    work.mkdir(exist_ok=True)
+    for old in work.iterdir():
+        incoming = source / old.name
+        if not incoming.exists() and not incoming.is_symlink():
+            if old.name not in {"node_modules", "target"} or old.is_symlink() or not old.is_dir():
+                discard(old)
+    for path in source.iterdir():
+        dest = work / path.name
+        if path.is_dir() and not path.is_symlink():
+            if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+                discard(dest)
+            refresh(path, dest)
+        else:
+            if not path.is_symlink() and not dest.is_symlink() and dest.is_file():
+                incoming, current = path.stat(), dest.stat()
+                if (incoming.st_mode, incoming.st_size) == (current.st_mode, current.st_size) and digest(path) == digest(dest):
+                    continue
+            discard(dest)
+            path.replace(dest)
+
+
 def db():
     con = sqlite3.connect(ROOT / "queue.db", timeout=30)
     con.row_factory = sqlite3.Row
     con.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, digest TEXT, lane TEXT, slots INTEGER, state TEXT, submitted REAL, started REAL, finished REAL, code INTEGER)")
     con.execute("CREATE TABLE IF NOT EXISTS host_policy (id INTEGER PRIMARY KEY, spec TEXT NOT NULL)")
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+            con.execute("UPDATE jobs SET slots=slots*100")
+            row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
+            if row:
+                policy = json.loads(row[0])
+                policy["capacity"] *= 100
+                con.execute("UPDATE host_policy SET spec=?", (json.dumps(policy),))
+            con.execute("PRAGMA user_version=1")
+        con.execute("CREATE TABLE IF NOT EXISTS measurements (id TEXT PRIMARY KEY, project TEXT, task TEXT, requested INTEGER, cpu_seconds REAL, elapsed REAL)")
     return con
 
 
@@ -164,8 +234,6 @@ def dispatch(con, scheduler_fd):
             return True
         policy = json.loads(con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()[0])
         capacity = policy["capacity"]
-        if not can_start(policy):
-            return True
         available = capacity - sum(row["slots"] for row in running)
         lanes = {row["lane"] for row in running}
         for row in queued:
@@ -175,6 +243,8 @@ def dispatch(con, scheduler_fd):
                 if time.time() - row["submitted"] >= 30:
                     break
                 continue
+            if lanes and not can_start(policy):
+                break
             jid = row["id"]
             with (jobdir(jid) / "runner.lock").open("a") as lock:
                 if not try_lock(lock):
@@ -200,15 +270,35 @@ def run_job(jid, lockfd):
             return
     code = 1
     try:
-        work = directory / "work"
-        work.mkdir()
-        with zipfile.ZipFile(directory / "input.zip") as z:
-            spec = json.loads(z.read("task.json"))
-            unpack(z, work, "src/")
         cache = ROOT / "cache" / state(con, jid)["lane"]
         cache.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, OUTLOAD_CACHE=str(cache), OUTLOAD_JOB_ID=jid)
-        code = subprocess.run(spec["command"], cwd=work, env=env, pass_fds=(lockfd,)).returncode
+        work = ROOT / "workspaces" / cache.name
+        work.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as tmp, zipfile.ZipFile(directory / "input.zip") as z:
+            source = Path(tmp)
+            spec = json.loads(z.read("task.json"))
+            unpack(z, source, "src/")
+            refresh(source, work)
+        policy = json.loads(con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()[0])
+        env = dict(os.environ, OUTLOAD_CACHE=str(cache), OUTLOAD_JOB_ID=jid, OUTLOAD_EXECUTING="1",
+                   PATH=policy.get("path", os.environ.get("PATH", os.defpath)))
+        started = time.monotonic()
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        if not (directory / "cancel").exists():
+            proc = subprocess.Popen(spec["command"], cwd=work, env=env, start_new_session=True, pass_fds=(lockfd,))
+            while proc.poll() is None:
+                if (directory / "cancel").exists():
+                    terminate_group(proc.pid)
+                    break
+                try:
+                    proc.wait(timeout=0.15)
+                except subprocess.TimeoutExpired:
+                    pass
+            code = proc.wait()
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+            with con:
+                con.execute("UPDATE measurements SET cpu_seconds=?,elapsed=? WHERE id=?", (cpu, time.monotonic()-started, jid))
         with zipfile.ZipFile(directory / "result.tmp", "w", zipfile.ZIP_DEFLATED) as z:
             pack(z, work, spec["outputs"], missing_ok=code != 0)
         os.replace(directory / "result.tmp", directory / "result.zip")
@@ -216,8 +306,20 @@ def run_job(jid, lockfd):
         print(f"outload: {exc}", flush=True)
         code = code or 1
     with con:
+        con.execute("BEGIN IMMEDIATE")
+        cancelled = (directory / "cancel").exists()
+        result = "cancelled" if cancelled else "failed" if code else "succeeded"
         con.execute("UPDATE jobs SET state=?,finished=?,code=? WHERE id=?",
-                    ("failed" if code else "succeeded", time.time(), code, jid))
+                    (result, time.time(), 130 if cancelled else code, jid))
+
+
+def terminate_group(pgid):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+        time.sleep(0.3)
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def digest(path):
@@ -247,14 +349,23 @@ def accept(con, jid):
             target = directory / "input.zip"
             target.unlink(missing_ok=True)  # Recover a pre-commit upload after a crash.
             os.link(path, target)
+            cpu = spec["cpu"] if "cpu" in spec else 100 * positive(spec.get("slots", 1))
+            con.execute("INSERT INTO measurements(id,project,task,requested) VALUES(?,?,?,?)",
+                        (jid, spec.get("project", "legacy"), spec.get("task", "legacy"), cpu))
             con.execute("INSERT INTO jobs VALUES(?,?,?,?,'queued',?,NULL,NULL,NULL)",
-                        (jid, checksum, spec["lane"], positive(spec["slots"]), time.time()))
+                        (jid, checksum, spec["lane"], positive(cpu), time.time()))
 
 
 def worker(action, arg):
     con = db()
     if action == "setup":
         policy = json.loads(arg)
+        policy["capacity"] = policy.get("capacity") or 100 * (os.cpu_count() or 1)
+        if policy["pause_on_memory_pressure"] is None:
+            policy["pause_on_memory_pressure"] = sys.platform == "darwin"
+        shell = os.environ.get("SHELL", "/bin/sh")
+        paths = subprocess.check_output([shell, "-lc", "/usr/bin/printenv PATH"], text=True).splitlines()
+        policy["path"] = paths[-1]
         if policy.get("pause_on_memory_pressure"):
             subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], check=True, stdout=subprocess.DEVNULL)
         with con:
@@ -263,7 +374,28 @@ def worker(action, arg):
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
+    if action == "stats":
+        where = "WHERE project=? AND task=?" if arg else ""
+        params = json.loads(arg) if arg else ()
+        rows = con.execute(f"""SELECT project,task,COUNT(cpu_seconds) AS samples,
+            ROUND(AVG(100.0*cpu_seconds/elapsed),1) AS mean_cpu,
+            ROUND(MAX(100.0*cpu_seconds/elapsed),1) AS max_cpu
+            FROM measurements {where} GROUP BY project,task""", params)
+        history = con.execute(f"""SELECT m.id,project,task,requested AS requested_cpu,state,finished,
+            cpu_seconds,elapsed,ROUND(100.0*cpu_seconds/elapsed,1) AS measured_cpu
+            FROM measurements m JOIN jobs j ON j.id=m.id {where} ORDER BY submitted DESC LIMIT 100""", params)
+        print(json.dumps(dict(summary=list(map(dict, rows)), recent=list(map(dict, history)))))
+        return
     directory = jobdir(arg)
+    if action == "cancel":
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            current = state(con, arg)["state"]
+            if current == "queued":
+                con.execute("UPDATE jobs SET state='cancelled',finished=?,code=130 WHERE id=?", (time.time(), arg))
+            elif current == "running":
+                (directory / "cancel").touch()
+        return
     if action == "submit":
         accept(con, arg)
     wake(con)
@@ -273,11 +405,13 @@ def worker(action, arg):
         return
     info = state(con, arg)
     if action in {"submit", "status"}:
+        info["cpu"] = info["slots"]
+        info["slots"] = (info["cpu"] + 99) // 100
         print(json.dumps(info))
     elif action in {"logs", "result"}:
         if action == "result" and info["state"] not in TERMINAL:
             raise ValueError("job has not finished")
-        if action == "logs" and info["state"] == "queued" and not (directory / "log").exists():
+        if action == "logs" and not (directory / "log").exists():
             return
         with (directory / ("log" if action == "logs" else "result.zip")).open("rb") as f:
             shutil.copyfileobj(f, sys.stdout.buffer)
@@ -295,17 +429,28 @@ def call(host, action, arg, **kw):
     if host == "local":
         subprocess.run([sys.executable, SCRIPT, "_worker", action, arg], check=True, **kw)
     else:
-        channel(host, shlex.join(["python3", ".outload/bin/outload", "_worker", action, arg]), **kw)
+        interpreter = 'py=.outload/bin/python; if [ ! -x "$py" ]; then py=python3; fi; '
+        arguments = shlex.join([".outload/bin/outload", "_worker", action, arg])
+        channel(host, interpreter + 'exec "$py" ' + arguments, **kw)
 
 
 def clientdir(jid):
     return ROOT / "client" / jobdir(jid).name
 
 
+def project_config(base):
+    path = base / "outload.toml"
+    if path.is_file():
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    return read(base / "outload.json")
+
+
 def snapshot(args):
     start = time.monotonic()
     base = Path.cwd().resolve()
-    spec = read(base / "outload.json")["tasks"][args.task]
+    config = project_config(base)
+    spec = config["tasks"][args.task]
     command = strings(spec["command"])
     if not command:
         raise ValueError("empty command")
@@ -314,39 +459,78 @@ def snapshot(args):
         raise ValueError("expected nonempty lane")
     identity = json.dumps([os.uname().nodename, str(base), lane])
     task = dict(command=command, outputs=strings(spec.get("outputs", [])),
-                slots=positive(spec.get("slots", 1)), lane=hashlib.sha256(identity.encode()).hexdigest())
+                cpu=positive(spec["cpu"]) if "cpu" in spec else 100 * positive(spec.get("slots", 1)),
+                project=config.get("project", {}).get("name", base.name), task=args.task, lane=hashlib.sha256(identity.encode()).hexdigest())
     jid = uuid.uuid4().hex
     d = clientdir(jid)
     d.mkdir(parents=True)
     with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("task.json", json.dumps(task))
-        pack(z, base, spec["inputs"], "src/", strings(spec.get("exclude", [])))
-    save(d / "receipt.json", dict(host=args.host, input_sha256=digest(d / "input.zip"), prepare_seconds=time.monotonic()-start,
+        git_inputs = "inputs" not in spec
+        inputs = spec.get("inputs")
+        exclude = strings(spec.get("exclude", []))
+        if git_inputs:
+            files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], cwd=base)
+            inputs = [os.fsdecode(f) for f in files.split(b"\0") if f and os.path.lexists(base / os.fsdecode(f))]
+            inputs = [name for name in inputs if not any(part in {"node_modules", "target", ".outload"}
+                      or part.startswith(".env") for part in Path(name).parts)]
+        pack(z, base, inputs, "src/", exclude, git_inputs=git_inputs)
+    save(d / "receipt.json", dict(host=args.host, has_outputs=bool(task["outputs"]), input_sha256=digest(d / "input.zip"), prepare_seconds=time.monotonic()-start,
                                   upload_bytes=(d / "input.zip").stat().st_size))
     print(jid, flush=True)
     return jid
 
 
 def client(args):
+    default = ROOT / "default-host.json"
+    if args.action == "register":
+        save(default, args.host)
+        return
+    if args.action in {"submit", "run", "stats"}:
+        if args.action != "stats" and os.environ.get("OUTLOAD_EXECUTING") == "1":
+            raise ValueError("recursive offload from a worker task")
+        args.host = args.host or (read(default) if default.exists() else None)
+        if not args.host:
+            raise ValueError("register a default worker or pass --host")
+    if args.action == "stats":
+        query = ""
+        if args.task:
+            base = Path.cwd().resolve()
+            project = project_config(base).get("project", {}).get("name", base.name)
+            query = json.dumps([project, args.task])
+        call(args.host, "stats", query)
+        return
     if args.action == "setup":
-        positive(args.capacity)
+        capacity = args.cpu_budget
+        if args.capacity is not None:
+            capacity = 100 * positive(args.capacity)
+        if capacity is not None:
+            positive(capacity)
         if min(args.min_free_gib, args.max_load) < 0:
             raise ValueError("resource thresholds must be nonnegative")
         if args.host != "local":
-            install = ('set -eu; umask 077; cd "$HOME"; mkdir -p .outload/bin; '
-                       'tmp=$(mktemp .outload/bin/install.XXXXXXXX); trap \'rm -f "$tmp"\' EXIT; '
-                       'cat > "$tmp"; python3 "$tmp" --help >/dev/null; mv "$tmp" .outload/bin/outload')
+            # Keep login-shell startup output out of the binary transfer protocol.
+            find_python = shlex.quote("python3 -c 'import sys; print(sys.executable)'")
+            install = (
+                'set -eu; umask 077; cd "$HOME"; mkdir -p .outload/bin; '
+                f'py=$("$SHELL" -lc {find_python} | tail -n 1); '
+                'tmp=$(mktemp .outload/bin/install.XXXXXXXX); '
+                """trap 'rm -f "$tmp" "$tmp.py"' EXIT; """
+                'cat > "$tmp"; "$py" "$tmp" --help >/dev/null; '
+                'ln -s "$py" "$tmp.py"; mv -f "$tmp.py" .outload/bin/python; '
+                'mv "$tmp" .outload/bin/outload'
+            )
             with SCRIPT.open("rb") as src:
                 channel(args.host, install, stdin=src)
-        policy = dict(capacity=args.capacity, min_free_gib=args.min_free_gib,
+        policy = dict(capacity=capacity, min_free_gib=args.min_free_gib,
                       max_load=args.max_load, pause_on_memory_pressure=args.pause_on_memory_pressure)
         call(args.host, "setup", json.dumps(policy))
         return
-    jid = snapshot(args) if args.action == "submit" else args.job
+    jid = snapshot(args) if args.action in {"submit", "run"} else args.job
     d = clientdir(jid)
     receipt = read(d / "receipt.json")
     host = receipt["host"]
-    if args.action in {"submit", "resume"}:
+    if args.action in {"submit", "resume", "run"}:
         if args.action == "resume":
             with tempfile.TemporaryFile() as f:
                 call(host, "lookup", jid, stdout=f)
@@ -360,6 +544,18 @@ def client(args):
         with (d / "input.zip").open("rb") as src:
             call(host, "submit", jid, stdin=src, stdout=subprocess.DEVNULL)
         save(d / "transfer.json", dict(upload_seconds=time.monotonic() - started))
+        if args.action == "run":
+            def follow(action, **options):
+                return client(argparse.Namespace(action=action, job=jid, **options))
+            code = follow("wait")
+            follow("logs")
+            if receipt["has_outputs"] and code != 130:
+                destination = args.dest or str(d / "artifacts")
+                follow("receive", dest=destination)
+                print(f"Artifacts: {destination}", file=sys.stderr)
+            return code
+    elif args.action == "cancel":
+        call(host, "cancel", jid)
     elif args.action == "logs":
         call(host, "logs", jid)
     elif args.action == "receive":
@@ -403,14 +599,23 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     setup = commands.add_parser("setup", help="install the worker and set its shared capacity")
     setup.add_argument("host")
-    setup.add_argument("--capacity", type=int, default=1)
+    budget = setup.add_mutually_exclusive_group()
+    budget.add_argument("--cpu-budget", type=int)
+    budget.add_argument("--capacity", type=int, help="legacy whole-core capacity")
     setup.add_argument("--min-free-gib", type=int, default=0)
     setup.add_argument("--max-load", type=int, default=0)
-    setup.add_argument("--pause-on-memory-pressure", action="store_true")
-    submit = commands.add_parser("submit", help="snapshot and submit a repository task")
-    submit.add_argument("task")
-    submit.add_argument("--host", required=True)
-    for name in ("resume", "status", "wait", "logs", "receive"):
+    setup.add_argument("--pause-on-memory-pressure", action=argparse.BooleanOptionalAction)
+    commands.add_parser("register").add_argument("host")
+    stats = commands.add_parser("stats")
+    stats.add_argument("task", nargs="?")
+    stats.add_argument("--host")
+    for name in ("run", "submit"):
+        sub = commands.add_parser(name)
+        sub.add_argument("task")
+        sub.add_argument("--host")
+        if name == "run":
+            sub.add_argument("--dest")
+    for name in ("resume", "status", "wait", "logs", "receive", "cancel"):
         sub = commands.add_parser(name)
         sub.add_argument("job")
         if name == "receive":
