@@ -66,7 +66,7 @@ def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=Fal
 
     def add(path):
         name = path.relative_to(base).as_posix()
-        ancestors = [name, *(str(p) for p in Path(name).parents)]
+        ancestors = [name, *(str(p) for p in Path(name).parents if p != Path("."))]
         if name in seen or ".git" in Path(name).parts or any(
             fnmatch.fnmatchcase(part, pat) for pat in exclude for part in ancestors
         ):
@@ -238,7 +238,9 @@ def dispatch(con, scheduler_fd):
         lanes = {row["lane"] for row in running}
         for row in queued:
             slots = min(capacity, row["slots"])
-            if slots > available or row["lane"] in lanes:
+            if row["lane"] in lanes:
+                continue
+            if slots > available:
                 # After 30 seconds, reserve upcoming capacity for the oldest blocked job.
                 if time.time() - row["submitted"] >= 30:
                     break
@@ -365,6 +367,8 @@ def worker(action, arg):
             policy["pause_on_memory_pressure"] = sys.platform == "darwin"
         shell = os.environ.get("SHELL", "/bin/sh")
         paths = subprocess.check_output([shell, "-lc", "/usr/bin/printenv PATH"], text=True).splitlines()
+        if not paths or not paths[-1].strip():
+            raise ValueError("worker login shell returned an empty PATH")
         policy["path"] = paths[-1]
         if policy.get("pause_on_memory_pressure"):
             subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], check=True, stdout=subprocess.DEVNULL)
@@ -377,10 +381,11 @@ def worker(action, arg):
     if action == "stats":
         where = "WHERE project=? AND task=?" if arg else ""
         params = json.loads(arg) if arg else ()
+        successful = where + (" AND " if where else " WHERE ") + "state='succeeded'"
         rows = con.execute(f"""SELECT project,task,COUNT(cpu_seconds) AS samples,
             ROUND(AVG(100.0*cpu_seconds/elapsed),1) AS mean_cpu,
             ROUND(MAX(100.0*cpu_seconds/elapsed),1) AS max_cpu
-            FROM measurements {where} GROUP BY project,task""", params)
+            FROM measurements JOIN jobs USING(id) {successful} GROUP BY project,task""", params)
         history = con.execute(f"""SELECT m.id,project,task,requested AS requested_cpu,state,finished,
             cpu_seconds,elapsed,ROUND(100.0*cpu_seconds/elapsed,1) AS measured_cpu
             FROM measurements m JOIN jobs j ON j.id=m.id {where} ORDER BY submitted DESC LIMIT 100""", params)
@@ -446,11 +451,18 @@ def project_config(base):
     return read(base / "outload.json")
 
 
+def check_destination(dest):
+    if dest.exists() or dest.is_symlink() or not dest.parent.is_dir():
+        raise ValueError("choose a new destination directory under an existing parent")
+
+
 def snapshot(args):
     start = time.monotonic()
     base = Path.cwd().resolve()
     config = project_config(base)
     spec = config["tasks"][args.task]
+    if args.action == "run" and args.dest and spec.get("outputs"):
+        check_destination(Path(args.dest).absolute())
     command = strings(spec["command"])
     if not command:
         raise ValueError("empty command")
@@ -513,7 +525,7 @@ def client(args):
             find_python = shlex.quote("python3 -c 'import sys; print(sys.executable)'")
             install = (
                 'set -eu; umask 077; cd "$HOME"; mkdir -p .outload/bin; '
-                f'py=$("$SHELL" -lc {find_python} | tail -n 1); '
+                f'py=$("${{SHELL:-/bin/sh}}" -lc {find_python} | tail -n 1); '
                 'tmp=$(mktemp .outload/bin/install.XXXXXXXX); '
                 """trap 'rm -f "$tmp" "$tmp.py"' EXIT; """
                 'cat > "$tmp"; "$py" "$tmp" --help >/dev/null; '
@@ -551,7 +563,13 @@ def client(args):
             follow("logs")
             if receipt["has_outputs"] and code != 130:
                 destination = args.dest or str(d / "artifacts")
-                follow("receive", dest=destination)
+                try:
+                    follow("receive", dest=destination)
+                except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+                    if not code:
+                        raise
+                    print(f"Could not receive artifacts for {jid}: {error}", file=sys.stderr)
+                    return code
                 print(f"Artifacts: {destination}", file=sys.stderr)
             return code
     elif args.action == "cancel":
@@ -560,8 +578,7 @@ def client(args):
         call(host, "logs", jid)
     elif args.action == "receive":
         dest = Path(args.dest).absolute()
-        if dest.exists() or dest.is_symlink():
-            raise ValueError("choose a new destination directory")
+        check_destination(dest)
         with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
             started = time.monotonic()
             archive = Path(tmp) / "archive"
