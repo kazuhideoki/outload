@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Offload repository tasks to a trusted Mac over SSH."""
+import argparse
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import zipfile
+
+ROOT = Path(os.environ.get("OUTLOAD_HOME", Path.home() / ".outload")).resolve()
+SCRIPT = Path(__file__).resolve()
+TERMINAL = {"succeeded", "failed", "interrupted"}
+
+
+def save(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as f:
+        json.dump(value, f)
+    os.replace(f.name, path)
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def positive(value):
+    if type(value) is not int or value < 1:
+        raise ValueError("capacity and slots must be positive integers")
+    return value
+
+
+def jobdir(jid):
+    if not re.fullmatch("[a-f0-9]{32}", jid):
+        raise ValueError("invalid job ID")
+    return ROOT / "jobs" / jid
+
+
+def rel(name):
+    if not isinstance(name, str) or not name or any(p in {"", ".", ".."} for p in name.split("/")):
+        raise ValueError(f"expected a relative path: {name!r}")
+    return Path(name)
+
+
+def strings(items):
+    if not isinstance(items, list) or any(not isinstance(x, str) or not x for x in items):
+        raise ValueError("expected an array of nonempty strings")
+    return items
+
+
+def pack(z, base, names, prefix="", exclude=(), missing_ok=False):
+    seen = set()
+
+    def add(path):
+        name = path.relative_to(base).as_posix()
+        if name in seen or ".git" in Path(name).parts or any(fnmatch.fnmatchcase(name, pat) for pat in exclude):
+            return
+        seen.add(name)
+        if path.is_symlink() or not path.resolve().is_relative_to(base):
+            raise ValueError(f"symlink or external path: {name}")
+        if path.is_dir():
+            z.writestr(prefix + name + "/", b"")
+            for child in sorted(path.iterdir()):
+                add(child)
+        elif path.is_file():
+            z.write(path, prefix + name)
+        elif not missing_ok or path.exists():
+            raise ValueError(f"expected a regular file: {name}")
+
+    for name in strings(names):
+        path = base / rel(name)
+        if any(p.is_symlink() for p in path.parents if p.is_relative_to(base)):
+            raise ValueError(f"symlink ancestor: {name}")
+        add(path)
+
+
+def unpack(z, dest, prefix=""):
+    for entry in z.infolist():
+        if not entry.filename.startswith(prefix):
+            continue
+        path = dest / rel(entry.filename[len(prefix):].rstrip("/"))
+        if entry.is_dir():
+            path.mkdir(parents=True, exist_ok=True)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with z.open(entry) as src, path.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        path.chmod(0o700 if entry.external_attr >> 16 & 0o100 else 0o600)
+
+
+def db():
+    con = sqlite3.connect(ROOT / "queue.db", timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, digest TEXT, lane TEXT, slots INTEGER, state TEXT, submitted REAL, started REAL, finished REAL, code INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS host_policy (id INTEGER PRIMARY KEY, spec TEXT NOT NULL)")
+    return con
+
+
+def state(con, jid):
+    row = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    if row is None:
+        raise ValueError("unknown job ID")
+    return dict(row)
+
+
+def try_lock(file):
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def wake(con):
+    # Pair the idle decision with enqueue under the same database write lock.
+    with con, (ROOT / "scheduler.lock").open("a") as lock:
+        con.execute("BEGIN IMMEDIATE")
+        if not con.execute("SELECT 1 FROM jobs WHERE state IN ('running','queued') LIMIT 1").fetchone():
+            return
+        if try_lock(lock):
+            with (ROOT / "scheduler.log").open("ab") as log:
+                subprocess.Popen([sys.executable, SCRIPT, "_schedule", str(lock.fileno())],
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 start_new_session=True, pass_fds=(lock.fileno(),))
+
+
+def can_start(policy):
+    if shutil.disk_usage(ROOT).free < policy.get("min_free_gib", 0) * 1024**3:
+        return False
+    if policy.get("max_load") and os.getloadavg()[0] > policy["max_load"]:
+        return False
+    if policy.get("pause_on_memory_pressure"):
+        pressure = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                                  capture_output=True, text=True)
+        return pressure.returncode == 0 and pressure.stdout.strip() == "1"
+    return True
+
+
+def dispatch(con, scheduler_fd):
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        running = []
+        for row in con.execute("SELECT * FROM jobs WHERE state='running'").fetchall():
+            with (jobdir(row["id"]) / "runner.lock").open("a") as lock:
+                if try_lock(lock):
+                    con.execute("UPDATE jobs SET state='interrupted',finished=? WHERE id=?",
+                                (time.time(), row["id"]))
+                else:
+                    running.append(row)
+        queued = con.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY submitted,rowid").fetchall()
+        if not queued and not running:
+            fcntl.flock(scheduler_fd, fcntl.LOCK_UN)
+            return False
+        if not queued:
+            return True
+        policy = json.loads(con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()[0])
+        capacity = policy["capacity"]
+        if not can_start(policy):
+            return True
+        available = capacity - sum(row["slots"] for row in running)
+        lanes = {row["lane"] for row in running}
+        for row in queued:
+            slots = min(capacity, row["slots"])
+            if slots > available or row["lane"] in lanes:
+                # After 30 seconds, reserve upcoming capacity for the oldest blocked job.
+                if time.time() - row["submitted"] >= 30:
+                    break
+                continue
+            jid = row["id"]
+            with (jobdir(jid) / "runner.lock").open("a") as lock:
+                if not try_lock(lock):
+                    continue
+                with (jobdir(jid) / "log").open("ab") as log:
+                    subprocess.Popen([sys.executable, SCRIPT, "_run", jid, str(lock.fileno())],
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                     start_new_session=True, pass_fds=(lock.fileno(),))
+            con.execute("UPDATE jobs SET state='running',slots=?,started=? WHERE id=?",
+                        (slots, time.time(), jid))
+            available -= slots
+            lanes.add(row["lane"])
+        return True
+
+
+def run_job(jid, lockfd):
+    directory = jobdir(jid)
+    con = db()
+    # Wait for the dispatch transaction to commit before executing user code.
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        if state(con, jid)["state"] != "running":
+            return
+    code = 1
+    try:
+        work = directory / "work"
+        work.mkdir()
+        with zipfile.ZipFile(directory / "input.zip") as z:
+            spec = json.loads(z.read("task.json"))
+            unpack(z, work, "src/")
+        cache = ROOT / "cache" / state(con, jid)["lane"]
+        cache.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, OUTLOAD_CACHE=str(cache), OUTLOAD_JOB_ID=jid)
+        code = subprocess.run(spec["command"], cwd=work, env=env, pass_fds=(lockfd,)).returncode
+        with zipfile.ZipFile(directory / "result.tmp", "w", zipfile.ZIP_DEFLATED) as z:
+            pack(z, work, spec["outputs"], missing_ok=code != 0)
+        os.replace(directory / "result.tmp", directory / "result.zip")
+    except Exception as exc:
+        print(f"outload: {exc}", flush=True)
+        code = code or 1
+    with con:
+        con.execute("UPDATE jobs SET state=?,finished=?,code=? WHERE id=?",
+                    ("failed" if code else "succeeded", time.time(), code, jid))
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def accept(con, jid):
+    directory = jobdir(jid)
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory) as upload:
+        shutil.copyfileobj(sys.stdin.buffer, upload)
+        upload.flush()
+        path = Path(upload.name)
+        checksum = digest(path)
+        with zipfile.ZipFile(path) as z:
+            spec = json.loads(z.read("task.json"))
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            existing = con.execute("SELECT digest FROM jobs WHERE id=?", (jid,)).fetchone()
+            if existing:
+                if existing[0] != checksum:
+                    raise ValueError("job ID already belongs to different input")
+                return
+            if not con.execute("SELECT 1 FROM host_policy WHERE id=1").fetchone():
+                raise ValueError("run setup on this worker first")
+            target = directory / "input.zip"
+            target.unlink(missing_ok=True)  # Recover a pre-commit upload after a crash.
+            os.link(path, target)
+            con.execute("INSERT INTO jobs VALUES(?,?,?,?,'queued',?,NULL,NULL,NULL)",
+                        (jid, checksum, spec["lane"], positive(spec["slots"]), time.time()))
+
+
+def worker(action, arg):
+    con = db()
+    if action == "setup":
+        policy = json.loads(arg)
+        if policy.get("pause_on_memory_pressure"):
+            subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], check=True, stdout=subprocess.DEVNULL)
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            positive(policy["capacity"])
+            con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
+        wake(con)
+        return
+    directory = jobdir(arg)
+    if action == "submit":
+        accept(con, arg)
+    wake(con)
+    if action == "lookup":
+        row = con.execute("SELECT digest FROM jobs WHERE id=?", (arg,)).fetchone()
+        print(json.dumps(row["digest"] if row else None))
+        return
+    info = state(con, arg)
+    if action in {"submit", "status"}:
+        print(json.dumps(info))
+    elif action in {"logs", "result"}:
+        if action == "result" and info["state"] not in TERMINAL:
+            raise ValueError("job has not finished")
+        if action == "logs" and info["state"] == "queued" and not (directory / "log").exists():
+            return
+        with (directory / ("log" if action == "logs" else "result.zip")).open("rb") as f:
+            shutil.copyfileobj(f, sys.stdout.buffer)
+    else:
+        raise ValueError("unknown worker action")
+
+
+def channel(host, remote, **kw):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", host):
+        raise ValueError("expected an SSH host alias")
+    subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", host, remote], check=True, **kw)
+
+
+def call(host, action, arg, **kw):
+    if host == "local":
+        subprocess.run([sys.executable, SCRIPT, "_worker", action, arg], check=True, **kw)
+    else:
+        channel(host, shlex.join(["python3", ".outload/bin/outload", "_worker", action, arg]), **kw)
+
+
+def clientdir(jid):
+    return ROOT / "client" / jobdir(jid).name
+
+
+def snapshot(args):
+    start = time.monotonic()
+    base = Path.cwd().resolve()
+    spec = read(base / "outload.json")["tasks"][args.task]
+    command = strings(spec["command"])
+    if not command:
+        raise ValueError("empty command")
+    lane = spec.get("lane", args.task)
+    if not isinstance(lane, str) or not lane:
+        raise ValueError("expected nonempty lane")
+    identity = json.dumps([os.uname().nodename, str(base), lane])
+    task = dict(command=command, outputs=strings(spec.get("outputs", [])),
+                slots=positive(spec.get("slots", 1)), lane=hashlib.sha256(identity.encode()).hexdigest())
+    jid = uuid.uuid4().hex
+    d = clientdir(jid)
+    d.mkdir(parents=True)
+    with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("task.json", json.dumps(task))
+        pack(z, base, spec["inputs"], "src/", strings(spec.get("exclude", [])))
+    save(d / "receipt.json", dict(host=args.host, input_sha256=digest(d / "input.zip"), prepare_seconds=time.monotonic()-start,
+                                  upload_bytes=(d / "input.zip").stat().st_size))
+    print(jid, flush=True)
+    return jid
+
+
+def client(args):
+    if args.action == "setup":
+        positive(args.capacity)
+        if min(args.min_free_gib, args.max_load) < 0:
+            raise ValueError("resource thresholds must be nonnegative")
+        if args.host != "local":
+            install = ('set -eu; umask 077; cd "$HOME"; mkdir -p .outload/bin; '
+                       'tmp=$(mktemp .outload/bin/install.XXXXXXXX); trap \'rm -f "$tmp"\' EXIT; '
+                       'cat > "$tmp"; python3 "$tmp" --help >/dev/null; mv "$tmp" .outload/bin/outload')
+            with SCRIPT.open("rb") as src:
+                channel(args.host, install, stdin=src)
+        policy = dict(capacity=args.capacity, min_free_gib=args.min_free_gib,
+                      max_load=args.max_load, pause_on_memory_pressure=args.pause_on_memory_pressure)
+        call(args.host, "setup", json.dumps(policy))
+        return
+    jid = snapshot(args) if args.action == "submit" else args.job
+    d = clientdir(jid)
+    receipt = read(d / "receipt.json")
+    host = receipt["host"]
+    if args.action in {"submit", "resume"}:
+        if args.action == "resume":
+            with tempfile.TemporaryFile() as f:
+                call(host, "lookup", jid, stdout=f)
+                f.seek(0)
+                known = json.load(f)
+            if known is not None:
+                if known != receipt["input_sha256"]:
+                    raise ValueError("worker has different input for this job ID")
+                return
+        started = time.monotonic()
+        with (d / "input.zip").open("rb") as src:
+            call(host, "submit", jid, stdin=src, stdout=subprocess.DEVNULL)
+        save(d / "transfer.json", dict(upload_seconds=time.monotonic() - started))
+    elif args.action == "logs":
+        call(host, "logs", jid)
+    elif args.action == "receive":
+        dest = Path(args.dest).absolute()
+        if dest.exists() or dest.is_symlink():
+            raise ValueError("choose a new destination directory")
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            started = time.monotonic()
+            archive = Path(tmp) / "archive"
+            with archive.open("wb") as f:
+                call(host, "result", jid, stdout=f)
+            download_seconds = time.monotonic() - started
+            stage = Path(tmp) / "files"
+            stage.mkdir()
+            with zipfile.ZipFile(archive) as z:
+                unpack(z, stage)
+            stage.rename(dest)
+            save(d / "received.json", dict(destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
+    else:
+        while True:
+            with tempfile.TemporaryFile() as f:
+                call(host, "status", jid, stdout=f)
+                f.seek(0)
+                info = json.load(f)
+            if args.action == "status" or info["state"] in TERMINAL:
+                info.update(receipt, received=(d / "received.json").exists())
+                if (d / "transfer.json").exists():
+                    info.update(read(d / "transfer.json"))
+                if (d / "received.json").exists():
+                    info["receipt"] = read(d / "received.json")
+                print(json.dumps(info))
+                if args.action == "wait":
+                    code = info["code"]
+                    return 1 if code is None else 128-code if code < 0 else code
+                return
+            time.sleep(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    setup = commands.add_parser("setup", help="install the worker and set its shared capacity")
+    setup.add_argument("host")
+    setup.add_argument("--capacity", type=int, default=1)
+    setup.add_argument("--min-free-gib", type=int, default=0)
+    setup.add_argument("--max-load", type=int, default=0)
+    setup.add_argument("--pause-on-memory-pressure", action="store_true")
+    submit = commands.add_parser("submit", help="snapshot and submit a repository task")
+    submit.add_argument("task")
+    submit.add_argument("--host", required=True)
+    for name in ("resume", "status", "wait", "logs", "receive"):
+        sub = commands.add_parser(name)
+        sub.add_argument("job")
+        if name == "receive":
+            sub.add_argument("dest")
+    if sys.version_info < (3, 11):
+        raise ValueError("outload requires Python 3.11 or newer")
+    os.umask(0o077)
+    if sys.argv[1:2] not in (["--help"], ["-h"]):
+        ROOT.mkdir(exist_ok=True, parents=True)
+    if sys.argv[1:2] == ["_worker"]:
+        return worker(*sys.argv[2:])
+    if sys.argv[1:2] == ["_schedule"]:
+        con = db()
+        while dispatch(con, int(sys.argv[2])):
+            time.sleep(0.4)
+        return
+    if sys.argv[1:2] == ["_run"]:
+        return run_job(sys.argv[2], int(sys.argv[3]))
+    return client(parser.parse_args())
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
+        sys.exit(f"outload: {exc}")
