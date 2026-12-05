@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "gh atlas hook",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}
