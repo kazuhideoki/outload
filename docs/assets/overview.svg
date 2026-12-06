@@ -45,7 +45,7 @@
     @keyframes qEmpty { 0%,15% { opacity: 1 } 16%,42% { opacity: 0 } 44%,100% { opacity: 1 } }
     @keyframes qWait { 0%,17% { opacity: 0 } 19%,39% { opacity: 1 } 41%,100% { opacity: 0 } }
 
-    /* 3. each repo + task keeps its own cached lane */
+    /* 3. each checkout + lane keeps its own cached workspace */
     #idleA { animation-name: idleA; } #idleB { animation-name: idleB; } #idleC { animation-name: idleC; }
     @keyframes idleA { 0%,9% { opacity: 1 } 11%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
     @keyframes idleB { 0%,11% { opacity: 1 } 13%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
@@ -161,7 +161,7 @@
   <text id="qEmpty" class="anim xs dim" x="434" y="214">empty</text>
   <text id="qWait" class="anim xs a" x="600" y="214" opacity="0">waits: 600 + 300 &gt; 800</text>
 
-  <text x="424" y="258" class="xs muted">Lanes · one cached workspace per repo + task (target/, node_modules/ kept)</text>
+  <text x="424" y="258" class="xs muted">Lanes · cached workspace per checkout + lane (lane defaults to task name)</text>
   <g>
     <rect x="424" y="266" width="492" height="38" rx="10" fill="#0d1526" stroke="#243250"/>
     <text id="idleA" class="anim mono xs dim" x="444" y="289">repo-a build · idle</text>
