@@ -2,6 +2,8 @@
 
 Run repository tasks on another Mac. Repositories on the same worker account share a CPU budget and queue. Your client freezes the input before upload, so you can edit the checkout, disconnect, or collect the result later.
 
+![outload overview: a client Mac freezes repository inputs and sends them over SSH; the worker Mac shares one CPU budget across repositories, queues jobs that do not fit, runs them in cached lanes, and returns logs and outputs](docs/assets/overview.svg)
+
 ## Quick start
 
 Both Macs need Python 3.11+ and SSH access. Put this checkout's executable on the requesting Mac's PATH, install the worker, then register your usual destination:
