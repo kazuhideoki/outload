@@ -1,0 +1,11 @@
+{
+  "gh-atlas": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "gh atlas hook --antigravity",
+        "timeout": 120
+      }
+    ]
+  }
+}
