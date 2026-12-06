@@ -103,7 +103,8 @@ def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=Fal
             for child in sorted(path.iterdir()):
                 add(child)
         elif path.is_file():
-            z.write(path, prefix + name)
+            compression = zipfile.ZIP_STORED if path.suffix.lower() == ".zip" else z.compression
+            z.write(path, prefix + name, compress_type=compression)
         elif not missing_ok or path.exists():
             raise ValueError(f"expected a regular file: {name}")
 

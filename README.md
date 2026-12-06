@@ -50,6 +50,8 @@ Run `outload run test` from a shell or Make recipe. A worker task receives `OUTL
 
 ## Commands and recovery
 
+Outload stores files with the `.zip` extension (case-insensitive) without recompressing them in input and result archives. Other regular files use DEFLATE. To enable this for results, update the worker with `outload setup HOST` using its existing policy options. When a task accepts source files directly, select them as inputs to avoid preparing a separate tar archive on the client.
+
 | Command | Behavior |
 | --- | --- |
 | `register HOST` | Save the default destination on this client. |
@@ -86,4 +88,4 @@ Existing `outload.json` tasks and receipts are supported. TOML takes precedence.
 
 ## Verification
 
-Run `python3 tests/gc.py` for local retention and fault-injection coverage. Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).
+Run `python3 tests/archive.py` for input and result compression coverage. Run `python3 tests/gc.py` for local retention and fault-injection coverage. Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).
