@@ -1,6 +1,5 @@
 """Measure outload's ZIP paths on two Macs. See docs/transfer-benchmark.md."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -129,14 +128,14 @@ def run(args):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "worker":
+    if sys.argv[1:2] == ["worker"]:
         worker(Path(sys.argv[2]).resolve(), *sys.argv[3:])
-    elif sys.argv[1] == "fixtures":
+    elif sys.argv[1:2] == ["fixtures"]:
         fixtures(Path(sys.argv[2]))
     else:
         parser = argparse.ArgumentParser()
         parser.add_argument("host")
         parser.add_argument("ip", nargs="+")
-        parser.add_argument("--python", default="/opt/homebrew/bin/python3")
+        parser.add_argument("--python", default="python3", help="remote Python 3.11+ executable")
         parser.add_argument("--repeats", type=int, default=3)
         run(parser.parse_args())

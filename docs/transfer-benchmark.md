@@ -10,7 +10,7 @@
 
 ## 再現
 
-処理端末には既存の outload ワーカーと Python がある。再試行時は両端の ifconfig と指示端末の route で処理端末の各 IPv4 宛先を特定し、TB_IP、WIFI_IP、ETH_IP に設定する。公開データには各試行で確認したインターフェース名を残した。コマンドはリポジトリのルートで実行する。
+処理端末には既存の outload ワーカーと Python がある。再試行時は両端の ifconfig と指示端末の route で処理端末の各 IPv4 宛先を特定し、TB_IP、WIFI_IP、ETH_IP に設定する。公開データには各試行で確認したインターフェース名を残した。build-mac は同じ SSH ホスト鍵を使って処理端末に接続するエイリアスの例。コマンドはリポジトリのルートで実行する。処理端末の非対話 SSH で python3 が 3.11 未満の場合は、transfer.py に --python で実行ファイルを指定する。
 
 ```sh
 python3 benchmarks/transfer.py build-mac "$TB_IP" "$WIFI_IP"
@@ -90,6 +90,6 @@ ZIP 比較は現行の pack・unpack・refresh・digest を呼び出す。送信
 
 Thunderbolt Bridge 経由でジョブ `495061c141154de99bf9e0f85d14c8ce` を投入し、成功・未受領の状態を確認した。投入後、指示端末上のテキストを編集し、元の ZIP を削除した。2 台を直結するケーブルを抜くと直結 IP の SSH はタイムアウトした。保存済みの SSH エイリアスで再接続すると、SSH_CONNECTION と route の両方で Wi-Fi（IPv6 の en0）を確認できた。
 
-同じ ID で resume し、別々のディレクトリへ 2 回 receive した。両方で投入時のテキストと ZIP のバイト列が一致し、抜線前後の started・finished と入力 SHA-256 も一致した。最後に release が成功した。この復旧には、接続経路が変わっても同一ワーカーへ到達できる SSH エイリアスを使う。
+同じ ID で resume し、別々のディレクトリへ 2 回 receive した。両方で投入時のテキストと ZIP のバイト列が一致し、抜線前後の started・finished と入力 SHA-256 も一致した。最後に release が成功した。投入時は試験用 SSH ラッパーで直結 IP を指定し、抜線後は通常の SSH 設定に戻した。常用時に直結を優先するには、同じエイリアスで直結アドレスに到達できるときだけその HostName を選び、抜線時は通常のホスト名に解決するよう SSH を設定する。接続状態ごとに SSH_CONNECTION と route で経路を確認できる。この復旧には、接続経路が変わっても同一ワーカーへ到達できる SSH エイリアスを使う。
 
 性能値は 8de3af8 時点の計測。物理抜線後の受領には、共有 workspace と cache の保持・回収を追加した main（fcdd949）を取り込んだクライアントを使用した。

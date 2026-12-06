@@ -50,7 +50,7 @@ Run `outload run test` from a shell or Make recipe. A worker task receives `OUTL
 
 ## Commands and recovery
 
-Outload stores files ending in `.zip` (case-insensitive) without recompressing them in input and result archives. Other regular files use DEFLATE. Both formats travel over the same SSH connection and support the same recovery commands.
+Outload stores files ending in `.zip` (case-insensitive) without recompressing them in input and result archives. Other regular files use DEFLATE. To enable this for results, update the worker with `outload setup HOST` using its existing policy options. When a task accepts source files directly, select them as inputs to avoid preparing a separate tar archive on the client.
 
 | Command | Behavior |
 | --- | --- |
