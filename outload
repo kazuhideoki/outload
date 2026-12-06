@@ -189,6 +189,7 @@ def db():
                            "input_purged REAL", "result_purged REAL"):
                 con.execute(f"ALTER TABLE jobs ADD COLUMN {column}")
             con.execute("PRAGMA user_version=2")
+        con.execute("CREATE INDEX IF NOT EXISTS jobs_lane ON jobs(lane)")
         con.execute("CREATE TABLE IF NOT EXISTS measurements (id TEXT PRIMARY KEY, project TEXT, task TEXT, requested INTEGER, cpu_seconds REAL, elapsed REAL)")
     return con
 
@@ -267,6 +268,119 @@ def sweep_jobs(side, jobs, collect):
     return {side + "_bytes": total, side + "_errors": failures}
 
 
+def real_directory(path):
+    return not path.is_symlink() and path.is_dir()
+
+
+def lane_due(con, path, ttl, explicit):
+    if ttl is None or not real_directory(path.parent) or not real_directory(path):
+        return False
+    active, last = con.execute("""SELECT MAX(state IN ('queued','running')),
+                                MAX(COALESCE(finished,started,submitted)) FROM jobs WHERE lane=?""",
+                               (path.name,)).fetchone()
+    if last is None and explicit:
+        last = path.stat().st_mtime
+    return not active and expired(last, ttl)
+
+
+def trash_entries():
+    trash = ROOT / "trash"
+    if real_directory(trash):
+        for path in trash.iterdir():
+            if re.fullmatch("[0-9a-f]{32}", path.name) and real_directory(path):
+                yield path
+
+
+def empty_trash(path, options):
+    # The directory inode itself is the per-token lock and survives rename.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return 0
+    try:
+        if not try_lock(fd) or not path.exists():
+            return 0
+        return remove_retired(path, options)
+    finally:
+        os.close(fd)
+
+
+def remove_retired(path, options):
+    size = payload_size(path) if options.get("report_size") else 0
+    if not options.get("dry_run"):
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            # Dependency caches can contain read-only directories. Repair only
+            # owned directories in the retired tree, never file or symlink targets.
+            for _, _, _, fd in os.fwalk(path):
+                info = os.fstat(fd)
+                if info.st_uid == os.geteuid() and info.st_mode & 0o300 != 0o300:
+                    os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o300)
+            shutil.rmtree(path)
+    return size
+
+
+def collect_lane(con, path, policy_key, ttl, explicit, options, automatic):
+    if not re.fullmatch("[0-9a-f]{64}", path.name) or not lane_due(con, path, ttl, explicit):
+        return None
+    if options.get("dry_run"):
+        return payload_size(path)
+
+    with ExitStack() as locks:
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            # Setup and job admission may have changed since the candidate scan.
+            if not explicit:
+                row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
+                ttl = json.loads(row[0]).get(policy_key) if row else None
+            if not lane_due(con, path, ttl, explicit):
+                return None
+            trash = ROOT / "trash"
+            trash.mkdir(exist_ok=True)
+            if not real_directory(trash):
+                raise ValueError("trash must be a real directory")
+            retired = trash / uuid.uuid4().hex
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            locks.callback(os.close, fd)
+            if not try_lock(fd):
+                return None
+            path.rename(retired)
+        return 0 if automatic else remove_retired(retired, options)
+
+
+def collect_lanes(con, policy, options, automatic, result):
+    if not automatic:
+        counts = sweep_jobs("worker", trash_entries(), lambda path: empty_trash(path, options))
+        result["worker_bytes"] += counts["worker_bytes"]
+        result["worker_errors"] += counts["worker_errors"]
+
+    for kind, key in (("workspaces", "workspace_ttl"), ("cache", "cache_ttl")):
+        count = "worker_" + kind + "_pruned"
+        result[count] = 0
+        explicit = options.get("prune_" + kind)
+        ttl = options["older_than"] if explicit else policy.get(key)
+        parent = ROOT / kind
+        if ttl is None or not real_directory(parent):
+            continue
+
+        def collect(path):
+            size = collect_lane(con, path, key, ttl, explicit, options, automatic)
+            if size is None:
+                return 0
+            result[count] += 1
+            return size
+
+        counts = sweep_jobs("worker", parent.iterdir(), collect)
+        result["worker_bytes"] += counts["worker_bytes"]
+        result["worker_errors"] += counts["worker_errors"]
+
+    if automatic and next(trash_entries(), None) is not None:
+        with (ROOT / "worker-gc.log").open("ab") as log:
+            subprocess.Popen([sys.executable, SCRIPT, "_trash"], stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=log, start_new_session=True)
+
+
 def worker_gc(con, options, *, automatic=False):
     record = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
     policy = json.loads(record[0]) if record else {}
@@ -275,7 +389,9 @@ def worker_gc(con, options, *, automatic=False):
     if automatic:
         query += " AND (has_outputs IS NOT NULL OR released IS NOT NULL)"
     ids = [row["id"] for row in con.execute(query)]
-    return sweep_jobs("worker", ids, lambda jid: collect_job(con, jid, policy, options))
+    result = sweep_jobs("worker", ids, lambda jid: collect_job(con, jid, policy, options))
+    collect_lanes(con, policy, options, automatic, result)
+    return result
 
 
 def periodic(name, sweep):
@@ -492,7 +608,7 @@ def worker(action, arg):
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
-    if action not in {"gc", "ack", "release"}:
+    if action not in {"gc", "gc-prune", "ack", "release"}:
         periodic("worker", lambda: worker_gc(con, {}, automatic=True))
     if action == "stats":
         where = "WHERE project=? AND task=?" if arg else ""
@@ -507,7 +623,7 @@ def worker(action, arg):
             FROM measurements m JOIN jobs j ON j.id=m.id {where} ORDER BY submitted DESC LIMIT 100""", params)
         print(json.dumps(dict(summary=list(map(dict, rows)), recent=list(map(dict, history)))))
         return
-    if action == "gc":
+    if action in {"gc", "gc-prune"}:
         print(json.dumps(worker_gc(con, json.loads(arg))))
         return
     directory = jobdir(arg)
@@ -677,7 +793,8 @@ def snapshot(args, d):
 def client(args):
     default = ROOT / "default-host.json"
     if args.action == "gc":
-        options = {key: getattr(args, key) for key in ("older_than", "dry_run", "include_unreceived")}
+        options = {key: getattr(args, key) for key in ("older_than", "dry_run", "include_unreceived",
+                                                       "prune_workspaces", "prune_cache")}
         options["report_size"] = True
         result = {}
         host = args.host or (read(default) if default.exists() else None)
@@ -685,7 +802,8 @@ def client(args):
             if not host:
                 raise ValueError("register a worker, pass --host, or use --client-only")
             with tempfile.TemporaryFile() as stream:
-                call(host, "gc", json.dumps(options), stdout=stream)
+                action = "gc-prune" if args.prune_workspaces or args.prune_cache else "gc"
+                call(host, action, json.dumps(options), stdout=stream)
                 stream.seek(0)
                 result.update(json.load(stream))
         if not args.worker_only:
@@ -732,7 +850,8 @@ def client(args):
             )
             with SCRIPT.open("rb") as src:
                 channel(args.host, install, stdin=src)
-        policy = dict(capacity=capacity, received_ttl=args.received_ttl or None,
+        policy = dict(capacity=capacity, workspace_ttl=args.workspace_ttl or None,
+                      cache_ttl=args.cache_ttl or None, received_ttl=args.received_ttl or None,
                       unreceived_ttl=args.unreceived_ttl or None, min_free_gib=args.min_free_gib,
                       max_load=args.max_load, pause_on_memory_pressure=args.pause_on_memory_pressure)
         call(args.host, "setup", json.dumps(policy))
@@ -879,11 +998,15 @@ def main():
     commands.add_parser("register").add_argument("host")
     setup.add_argument("--received-ttl", type=duration, default=DAY)
     setup.add_argument("--unreceived-ttl", type=duration, default=3 * DAY)
+    setup.add_argument("--workspace-ttl", type=duration, default=14 * DAY)
+    setup.add_argument("--cache-ttl", type=duration, default=0)
     gc = commands.add_parser("gc")
     gc.add_argument("--host")
     gc.add_argument("--older-than", type=duration)
     gc.add_argument("--dry-run", action="store_true")
     gc.add_argument("--include-unreceived", action="store_true")
+    gc.add_argument("--prune-workspaces", action="store_true")
+    gc.add_argument("--prune-cache", action="store_true")
     scope = gc.add_mutually_exclusive_group()
     scope.add_argument("--worker-only", action="store_true")
     scope.add_argument("--client-only", action="store_true")
@@ -918,7 +1041,14 @@ def main():
         return
     if sys.argv[1:2] == ["_run"]:
         return run_job(sys.argv[2], int(sys.argv[3]))
-    return client(parser.parse_args())
+    if sys.argv[1:2] == ["_trash"]:
+        counts = sweep_jobs("worker", trash_entries(), lambda path: empty_trash(path, {}))
+        return int(bool(counts["worker_errors"]))
+    args = parser.parse_args()
+    if args.action == "gc" and (args.prune_workspaces or args.prune_cache):
+        if args.older_than is None or args.client_only:
+            parser.error("lane pruning requires --older-than and worker collection")
+    return client(args)
 
 
 if __name__ == "__main__":
