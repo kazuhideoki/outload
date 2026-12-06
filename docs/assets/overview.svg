@@ -28,7 +28,7 @@
     @keyframes jobB { 0%,2% { opacity: 0; transform: translate(114px,205px) } 3.5%,5% { opacity: 1; transform: translate(114px,205px) } 10% { opacity: 0; transform: translate(260px,205px) } 10.5% { opacity: 0; transform: translate(404px,318px) } 14%,96% { opacity: 1; transform: translate(434px,318px) } 99%,100% { opacity: 0; transform: translate(434px,318px) } }
     @keyframes jobC { 0%,7% { opacity: 0; transform: translate(114px,135px) } 8%,9% { opacity: 1; transform: translate(114px,135px) } 14% { opacity: 0; transform: translate(260px,135px) } 14.5% { opacity: 0; transform: translate(404px,197px) } 18%,39% { opacity: 1; transform: translate(434px,197px) } 41% { opacity: 0; transform: translate(434px,197px) } 41.5% { opacity: 0; transform: translate(404px,364px) } 45%,96% { opacity: 1; transform: translate(434px,364px) } 99%,100% { opacity: 0; transform: translate(434px,364px) } }
     #keep { animation-name: keep; }
-    @keyframes keep { 0%,8% { opacity: 0 } 11%,95% { opacity: 1 } 98%,100% { opacity: 0 } }
+    @keyframes keep { 0%,17% { opacity: 0 } 19%,95% { opacity: 1 } 98%,100% { opacity: 0 } }
 
     /* 2. shared CPU budget */
     #segA { animation-name: segA; } #segB { animation-name: segB; } #segC { animation-name: segC; }
