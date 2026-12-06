@@ -11,6 +11,100 @@ import time
 CLI = Path(__file__).resolve().parents[1] / "outload"
 
 
+def check_lane_retention(cmd, repo, home):
+    jid = cmd("submit", "build").stdout.strip()
+    cmd("wait", jid)
+    with sqlite3.connect(home / "queue.db") as con:
+        lane, = con.execute("SELECT lane FROM jobs WHERE id=?", (jid,)).fetchone()
+        old = time.time() - 15 * 86400
+        con.execute("UPDATE jobs SET finished=? WHERE lane=?", (old, lane))
+        policy = json.loads(con.execute("SELECT spec FROM host_policy").fetchone()[0])
+        assert policy["workspace_ttl"] == 14 * 86400 and policy["cache_ttl"] is None
+        legacy = {key: value for key, value in policy.items() if key not in ("workspace_ttl", "cache_ttl")}
+        con.execute("UPDATE host_policy SET spec=?", (json.dumps(legacy),))
+
+    work = home / "workspaces" / lane
+    cache = home / "cache" / lane
+    orphan = cache.parent / ("f" * 64)
+    orphan.mkdir()
+    os.utime(orphan, (old, old))
+    link = cache.parent / ("e" * 64)
+    link.symlink_to(repo)
+    (home / "worker-gc.lock").write_text("0")
+    cmd("status", jid)
+    cmd("gc", "--worker-only", "--older-than", "0")
+    assert work.exists() and cache.exists() and orphan.exists()
+    assert cmd("gc", "--prune-cache", ok=False).returncode == 2
+    preview = json.loads(cmd("gc", "--worker-only", "--prune-cache", "--older-than", "7d",
+                             "--dry-run").stdout)
+    assert preview["worker_cache_pruned"] == 2 and preview["worker_workspaces_pruned"] == 0
+    assert orphan.exists() and cache.exists()
+
+    # Pause the real background remover at rmtree while CLI submissions continue.
+    hook = repo / "gc-hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text("""
+import os, sys, time
+from pathlib import Path
+if sys.argv[1:2] == ["_trash"]:
+    home = Path(os.environ["OUTLOAD_HOME"])
+    def pause(event, args):
+        if event == "shutil.rmtree" and not (home / "continue").exists():
+            (home / "deleting").touch()
+            for _ in range(600):
+                if (home / "continue").exists():
+                    return
+                time.sleep(0.05)
+            raise TimeoutError("deletion barrier timed out")
+    sys.addaudithook(pause)
+""")
+    cmd("receive", jid, repo / "first-result")
+    cmd("setup", "local", "--unreceived-ttl", "0", "--no-pause-on-memory-pressure")
+    (home / "worker-gc.lock").write_text("0")
+    cmd("status", jid, extra={"PYTHONPATH": str(hook)})
+    try:
+        for _ in range(100):
+            if (home / "deleting").exists():
+                break
+            time.sleep(0.05)
+        assert (home / "deleting").exists() and not work.exists()
+        assert cache.exists() and orphan.exists()
+        # The old workspace is busy in trash. Delete only the old caches synchronously.
+        counts = json.loads(cmd("gc", "--worker-only", "--prune-cache", "--older-than", "7d").stdout)
+        assert counts["worker_cache_pruned"] == 2 and not cache.exists() and not orphan.exists()
+        assert link.is_symlink()
+        (repo / "data").write_bytes(b"new input")
+        cmd("run", "build", "--dest", repo / "regenerated")
+        assert cache.is_dir() and (work / "report").exists()
+        (home / "continue").touch()
+        for _ in range(100):
+            if not list((home / "trash").iterdir()):
+                break
+            time.sleep(0.05)
+        assert not list((home / "trash").iterdir()) and (work / "report").exists()
+        cmd("receive", jid, repo / "old-result")
+        assert (repo / "regenerated/report").read_bytes() == b"new input"
+        assert (repo / "old-result/report").read_bytes() == (repo / "first-result/report").read_bytes()
+    finally:
+        (home / "continue").touch()
+
+    leftover = home / "trash" / ("a" * 32)
+    leftover.mkdir()
+    (leftover / "partial").write_bytes(b"left")
+    counts = json.loads(cmd("gc", "--worker-only").stdout)
+    assert counts["worker_bytes"] == 4 and not leftover.exists()
+    assert counts["worker_workspaces_pruned"] == 0
+
+    cmd("setup", "local", "--workspace-ttl", "0", "--cache-ttl", "7d",
+        "--no-pause-on-memory-pressure")
+    cmd("gc", "--worker-only")
+    assert work.exists() and cache.exists()
+    with sqlite3.connect(home / "queue.db") as con:
+        con.execute("UPDATE jobs SET finished=? WHERE lane=?", (old, lane))
+    cmd("gc", "--worker-only")
+    assert work.exists() and not cache.exists()
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp).resolve()
@@ -46,12 +140,19 @@ inputs = []
 command = ["sh", "-c", "echo diagnostics > report; exit 17"]
 inputs = []
 outputs = ["report"]
+[tasks.warm]
+lane = "waiting"
+command = ["true"]
+inputs = []
+[tasks.waiting]
+command = ["sleep", "30"]
+inputs = []
 [tasks.hold]
 command = ["sleep", "30"]
 inputs = []
 """)
         (repo / "data").write_bytes(os.urandom(128 * 1024))
-        cmd("setup", "local", "--no-pause-on-memory-pressure")
+        cmd("setup", "local", "--cpu-budget", "100", "--no-pause-on-memory-pressure")
         cmd("register", "local")
         builds = []
         for _ in range(3):
@@ -64,8 +165,9 @@ inputs = []
         job = home / "jobs" / kept
         archive = job / "result.zip"
         assert archive.exists()
+        cmd("run", "warm")
         hold = cmd("submit", "hold").stdout.strip()
-        queued = cmd("submit", "hold").stdout.strip()
+        queued = cmd("submit", "waiting").stdout.strip()
         assert json.loads(cmd("status", hold).stdout)["state"] == "running"
         assert json.loads(cmd("status", queued).stdout)["state"] == "queued"
         cmd("gc", "--older-than", "0", "--worker-only", "--include-unreceived", "--dry-run")
@@ -76,6 +178,10 @@ inputs = []
                 fcntl.flock(lock, fcntl.LOCK_SH)
                 cmd("release", kept)
                 assert archive.exists()
+        cmd("gc", "--worker-only", "--prune-workspaces", "--prune-cache", "--older-than", "0")
+        for active in (hold, queued):
+            lane = json.loads(cmd("status", active).stdout)["lane"]
+            assert (home / "workspaces" / lane).is_dir() and (home / "cache" / lane).is_dir()
         cmd("gc", "--worker-only", "--older-than", "0")
         for active in (hold, queued):
             assert (home / "jobs" / active / "input.zip").exists()
@@ -196,6 +302,14 @@ inputs = []
         cmd("register", "local")
         assert float((home / "client-gc.lock").read_text()) > 0
         assert (bad / "artifacts").is_dir()
+        lane_home = repo / "lane-state"
+
+        def lane_cmd(*args, extra=None, **kwargs):
+            return cmd(*args, extra={"OUTLOAD_HOME": str(lane_home)} | (extra or {}), **kwargs)
+
+        lane_cmd("setup", "local", "--unreceived-ttl", "0", "--no-pause-on-memory-pressure")
+        lane_cmd("register", "local")
+        check_lane_retention(lane_cmd, repo, lane_home)
         print("PASS: immediate release, lost replies, locks, retention clocks, local ownership and byte counts")
 
 
