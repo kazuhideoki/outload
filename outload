@@ -308,7 +308,16 @@ def empty_trash(path, options):
 def remove_retired(path, options):
     size = payload_size(path) if options.get("report_size") else 0
     if not options.get("dry_run"):
-        shutil.rmtree(path)
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            # Dependency caches can contain read-only directories. Repair only
+            # owned directories in the retired tree, never file or symlink targets.
+            for _, _, _, fd in os.fwalk(path):
+                info = os.fstat(fd)
+                if info.st_uid == os.geteuid() and info.st_mode & 0o300 != 0o300:
+                    os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o300)
+            shutil.rmtree(path)
     return size
 
 
@@ -599,7 +608,7 @@ def worker(action, arg):
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
-    if action not in {"gc", "ack", "release"}:
+    if action not in {"gc", "gc-prune", "ack", "release"}:
         periodic("worker", lambda: worker_gc(con, {}, automatic=True))
     if action == "stats":
         where = "WHERE project=? AND task=?" if arg else ""
@@ -614,7 +623,7 @@ def worker(action, arg):
             FROM measurements m JOIN jobs j ON j.id=m.id {where} ORDER BY submitted DESC LIMIT 100""", params)
         print(json.dumps(dict(summary=list(map(dict, rows)), recent=list(map(dict, history)))))
         return
-    if action == "gc":
+    if action in {"gc", "gc-prune"}:
         print(json.dumps(worker_gc(con, json.loads(arg))))
         return
     directory = jobdir(arg)
@@ -793,7 +802,8 @@ def client(args):
             if not host:
                 raise ValueError("register a worker, pass --host, or use --client-only")
             with tempfile.TemporaryFile() as stream:
-                call(host, "gc", json.dumps(options), stdout=stream)
+                action = "gc-prune" if args.prune_workspaces or args.prune_cache else "gc"
+                call(host, action, json.dumps(options), stdout=stream)
                 stream.seek(0)
                 result.update(json.load(stream))
         if not args.worker_only:
