@@ -53,19 +53,31 @@ Run `outload run test` from a shell or Make recipe. A worker task receives `OUTL
 | Command | Behavior |
 | --- | --- |
 | `register HOST` | Save the default destination on this client. |
-| `run TASK [--dest DIR]` | Submit, wait, print logs, and receive declared outputs. The default destination is the client job's artifacts directory. |
+| `run TASK [--dest DIR]` | Submit, wait, print logs, and receive declared outputs. The default destination is the client job's temporary artifacts directory (3 days). Pass `--dest DIR` for a permanent destination and `--keep` to leave the worker archive available after delivery. |
 | `submit TASK` | Print the job ID after snapshotting and before sending. |
 | `status ID` | Show state, worker, reservation, timestamps, input digest and transfer information. |
 | `wait ID` | Return the task's exit code. Interrupting the wait leaves the job running. |
 | `logs ID` | Print the worker's combined stdout and stderr so far. |
 | `cancel ID` | Cancel a queued job or request termination of the running command's process group. Wait returns 130 for cancellation. |
 | `resume ID` | Check the original host and resend the saved input only if the job is absent. |
-| `receive ID NEW_DIR` | Download and verify the archive, then publish the directory. Retry a failed transfer with the same ID. |
+| `receive ID NEW_DIR` | Download and verify the archive, then publish the directory. Retry with the same ID until release or expiry. Add `--release` to release after publication. |
+| `release ID` | Release the finished job's worker archive. Retrying the same release succeeds. |
+| `gc [--host HOST]` | Collect eligible client and worker payloads. Use `--dry-run` to preview logical bytes. |
 
-A lost acceptance response does not require a new submission. After a worker restart the next request wakes the scheduler; a lost runner is recorded as interrupted. Use trusted commands and SSH accounts. Worker files and history persist under `~/.outload`; there is no automatic retention deadline.
+### Storage and retention
+
+The client removes its input ZIP after confirmed acceptance (including a matching digest on resume). The worker removes its input after the job becomes terminal. Jobs without declared outputs need no receipt. Jobs with declared outputs can return reports even when their command fails. Plain `receive` leaves the worker copy available. A successful publication by `run` automatically releases it, including reports from failed commands. With `--keep`, normal worker expiry still applies. If release loses its reply, retry `outload release ID` using the printed ID and the already published files.
+
+Set worker result lifetimes with `outload setup HOST --received-ttl 24h --unreceived-ttl 3d` (defaults shown). The clocks start at the first confirmed receipt and job completion respectively. Zero disables the corresponding expiry. Explicit release stays immediate. Old worker records without output metadata are skipped by automatic sweeps. Explicit `gc` evaluates them using the unreceived expiry, and explicit `release` frees them immediately. Drain the old worker and finish existing transfers before upgrading.
+
+On the client, abandoned input ZIPs expire after 3 days. Only directories published by a new `run` using the implicit destination expire 3 days after publication. Explicit destinations, older deliveries, logs, receipts, CPU history, workspaces and caches are retained. A repository that stages its own copies owns their cleanup.
+
+Both ends sweep on use, at most once every five minutes, and the worker also sweeps while scheduling jobs. Idle hosts catch up on subsequent use. Explicit `gc` runs immediately. Select `--client-only` for offline cleanup or `--worker-only` to collect on the selected worker. `--older-than 24h` overrides the age for eligible payloads. Shortening the grace for unreceived results or unsent inputs also requires `--include-unreceived`. For example, `outload gc --worker-only --older-than 0 --include-unreceived --dry-run` previews removal of all unlocked terminal archives. Nonzero durations require a unit (s, m, h or d). Byte counts reflect file lengths for successfully processed jobs. A sweep reports individual job errors, continues with other jobs and returns a nonzero exit status for partial failure. Completed inputs and released results have no grace period. GC skips busy jobs and transfers.
+
+A lost acceptance response does not require a new submission. After a worker restart the next request wakes the scheduler; a lost runner is recorded as interrupted. Use trusted commands and SSH accounts. Worker data and history live under `~/.outload`.
 
 Existing `outload.json` tasks and receipts are supported. TOML takes precedence. Legacy `slots` and `--capacity` values count whole cores (100 units each). Drain active jobs before upgrading a legacy worker with setup; prior jobs have no retrospective CPU measurements.
 
 ## Verification
 
-Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).
+Run `python3 tests/gc.py` for local retention and fault-injection coverage. Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).

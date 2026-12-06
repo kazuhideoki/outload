@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offload repository tasks to a trusted Mac over SSH."""
+from contextlib import ExitStack
 import argparse
 import fcntl
 import fnmatch
@@ -25,6 +26,18 @@ import zipfile
 ROOT = Path(os.environ.get("OUTLOAD_HOME", Path.home() / ".outload")).resolve()
 SCRIPT = Path(__file__).resolve()
 TERMINAL = {"succeeded", "failed", "interrupted", "cancelled"}
+
+
+DAY = 86400
+
+
+def duration(value):
+    if value == "0":
+        return 0
+    match = re.fullmatch(r"(\d+)([dhms])", value)
+    if not match:
+        raise argparse.ArgumentTypeError("expected a duration such as 3d, 24h or 0")
+    return int(match[1]) * {"d": DAY, "h": 3600, "m": 60, "s": 1}[match[2]]
 
 
 def save(path, value):
@@ -171,6 +184,11 @@ def db():
                 policy["capacity"] *= 100
                 con.execute("UPDATE host_policy SET spec=?", (json.dumps(policy),))
             con.execute("PRAGMA user_version=1")
+        if con.execute("PRAGMA user_version").fetchone()[0] == 1:
+            for column in ("has_outputs INTEGER", "result_received REAL", "released REAL",
+                           "input_purged REAL", "result_purged REAL"):
+                con.execute(f"ALTER TABLE jobs ADD COLUMN {column}")
+            con.execute("PRAGMA user_version=2")
         con.execute("CREATE TABLE IF NOT EXISTS measurements (id TEXT PRIMARY KEY, project TEXT, task TEXT, requested INTEGER, cpu_seconds REAL, elapsed REAL)")
     return con
 
@@ -188,6 +206,97 @@ def try_lock(file):
         return True
     except BlockingIOError:
         return False
+
+
+def payload_size(path):
+    if path.is_symlink() or not path.is_dir():
+        return path.lstat().st_size
+    return sum(file.lstat().st_size for file in path.rglob("*") if file.is_symlink() or file.is_file())
+
+
+def expired(timestamp, seconds):
+    return seconds is not None and timestamp is not None and time.time() - timestamp >= seconds
+
+
+def collect_job(con, jid, policy, options):
+    directory = jobdir(jid)
+    size = 0
+    with ExitStack() as locks:
+        if not try_lock(locks.enter_context((directory / "runner.lock").open("a"))):
+            return 0
+        if not try_lock(locks.enter_context((directory / "transfer.lock").open("a"))):
+            return 0
+        row = state(con, jid)
+        if row["state"] not in TERMINAL:
+            return 0
+        received = row["result_received"]
+        limit = policy.get("received_ttl" if received is not None else "unreceived_ttl")
+        age = options.get("older_than")
+        if age is not None:
+            if received is None and not options.get("include_unreceived"):
+                age = max(age, limit) if limit is not None else None
+            limit = age
+        result_due = (row["released"] is not None or row["has_outputs"] == 0 or
+                      expired(received if received is not None else row["finished"], limit))
+        paths = [("source.tmp", None), ("result.tmp", None), ("input.zip", "input_purged")]
+        if result_due:
+            paths.append(("result.zip", "result_purged"))
+        for name, column in paths:
+            path = directory / name
+            if column and row[column] is not None:
+                continue
+            if path.exists():
+                if options.get("report_size"):
+                    size += payload_size(path)
+                if not options.get("dry_run"):
+                    discard(path)
+            if column and not options.get("dry_run"):
+                with con:
+                    con.execute(f"UPDATE jobs SET {column}=? WHERE id=?", (time.time(), jid))
+    return size
+
+
+def sweep_jobs(side, jobs, collect):
+    total = failures = 0
+    for job in jobs:
+        try:
+            total += collect(job)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+            failures += 1
+            print(f"outload: {side} cleanup deferred for {job}: {error}", file=sys.stderr)
+    return {side + "_bytes": total, side + "_errors": failures}
+
+
+def worker_gc(con, options, *, automatic=False):
+    record = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
+    policy = json.loads(record[0]) if record else {}
+    query = """SELECT id FROM jobs WHERE finished IS NOT NULL
+               AND (input_purged IS NULL OR result_purged IS NULL)"""
+    if automatic:
+        query += " AND (has_outputs IS NOT NULL OR released IS NOT NULL)"
+    ids = [row["id"] for row in con.execute(query)]
+    return sweep_jobs("worker", ids, lambda jid: collect_job(con, jid, policy, options))
+
+
+def periodic(name, sweep):
+    # Multiple CLI and scheduler processes may reach the same timer.
+    try:
+        with (ROOT / (name + "-gc.lock")).open("a+") as lock:
+            if not try_lock(lock):
+                return
+            lock.seek(0)
+            try:
+                last = float(lock.read())
+            except ValueError:
+                last = 0
+            if 0 <= time.time() - last < 300:
+                return
+            sweep()
+            lock.seek(0)
+            lock.truncate()
+            lock.write(str(time.time()))
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f"outload: {name} cleanup deferred: {error}", file=sys.stderr)
 
 
 def wake(con):
@@ -276,11 +385,13 @@ def run_job(jid, lockfd):
         cache.mkdir(parents=True, exist_ok=True)
         work = ROOT / "workspaces" / cache.name
         work.parent.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=directory) as tmp, zipfile.ZipFile(directory / "input.zip") as z:
-            source = Path(tmp)
+        with zipfile.ZipFile(directory / "input.zip") as z:
+            source = directory / "source.tmp"
+            source.mkdir()
             spec = json.loads(z.read("task.json"))
             unpack(z, source, "src/")
             refresh(source, work)
+            discard(source)
         policy = json.loads(con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()[0])
         env = dict(os.environ, OUTLOAD_CACHE=str(cache), OUTLOAD_JOB_ID=jid, OUTLOAD_EXECUTING="1",
                    PATH=policy.get("path", os.environ.get("PATH", os.defpath)))
@@ -313,6 +424,9 @@ def run_job(jid, lockfd):
         result = "cancelled" if cancelled else "failed" if code else "succeeded"
         con.execute("UPDATE jobs SET state=?,finished=?,code=? WHERE id=?",
                     (result, time.time(), 130 if cancelled else code, jid))
+
+    os.close(lockfd)
+    collect_job(con, jid, {}, {})
 
 
 def terminate_group(pgid):
@@ -354,8 +468,8 @@ def accept(con, jid):
             cpu = spec["cpu"] if "cpu" in spec else 100 * positive(spec.get("slots", 1))
             con.execute("INSERT INTO measurements(id,project,task,requested) VALUES(?,?,?,?)",
                         (jid, spec.get("project", "legacy"), spec.get("task", "legacy"), cpu))
-            con.execute("INSERT INTO jobs VALUES(?,?,?,?,'queued',?,NULL,NULL,NULL)",
-                        (jid, checksum, spec["lane"], positive(cpu), time.time()))
+            con.execute("INSERT INTO jobs(id,digest,lane,slots,state,submitted,has_outputs) VALUES(?,?,?,?,'queued',?,?)",
+                        (jid, checksum, spec["lane"], positive(cpu), time.time(), bool(spec.get("outputs"))))
 
 
 def worker(action, arg):
@@ -378,6 +492,8 @@ def worker(action, arg):
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
+    if action not in {"gc", "ack", "release"}:
+        periodic("worker", lambda: worker_gc(con, {}, automatic=True))
     if action == "stats":
         where = "WHERE project=? AND task=?" if arg else ""
         params = json.loads(arg) if arg else ()
@@ -391,6 +507,9 @@ def worker(action, arg):
             FROM measurements m JOIN jobs j ON j.id=m.id {where} ORDER BY submitted DESC LIMIT 100""", params)
         print(json.dumps(dict(summary=list(map(dict, rows)), recent=list(map(dict, history)))))
         return
+    if action == "gc":
+        print(json.dumps(worker_gc(con, json.loads(arg))))
+        return
     directory = jobdir(arg)
     if action == "cancel":
         with con:
@@ -400,6 +519,8 @@ def worker(action, arg):
                 con.execute("UPDATE jobs SET state='cancelled',finished=?,code=130 WHERE id=?", (time.time(), arg))
             elif current == "running":
                 (directory / "cancel").touch()
+        if current == "queued":
+            collect_job(con, arg, {}, {})
         return
     if action == "submit":
         accept(con, arg)
@@ -413,12 +534,32 @@ def worker(action, arg):
         info["cpu"] = info["slots"]
         info["slots"] = (info["cpu"] + 99) // 100
         print(json.dumps(info))
-    elif action in {"logs", "result"}:
-        if action == "result" and info["state"] not in TERMINAL:
+    elif action in {"ack", "release"}:
+        if info["state"] not in TERMINAL:
             raise ValueError("job has not finished")
-        if action == "logs" and not (directory / "log").exists():
+        if action == "release":
+            with con:
+                con.execute("UPDATE jobs SET released=COALESCE(released,?) WHERE id=?", (time.time(), arg))
+            collect_job(con, arg, {}, {})
+        else:
+            with (directory / "transfer.lock").open("a") as lock, con:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                con.execute("UPDATE jobs SET result_received=COALESCE(result_received,?) WHERE id=?",
+                            (time.time(), arg))
+    elif action == "result":
+        with (directory / "transfer.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            info = state(con, arg)
+            if info["state"] not in TERMINAL:
+                raise ValueError("job has not finished")
+            if info["released"] is not None or info["result_purged"] is not None:
+                raise ValueError(f"job {arg} result archive was purged or released")
+            with (directory / "result.zip").open("rb") as f:
+                shutil.copyfileobj(f, sys.stdout.buffer)
+    elif action == "logs":
+        if not (directory / "log").exists():
             return
-        with (directory / ("log" if action == "logs" else "result.zip")).open("rb") as f:
+        with (directory / "log").open("rb") as f:
             shutil.copyfileobj(f, sys.stdout.buffer)
     else:
         raise ValueError("unknown worker action")
@@ -443,6 +584,50 @@ def clientdir(jid):
     return ROOT / "client" / jobdir(jid).name
 
 
+def client_gc(options):
+    jobs = (ROOT / "client").glob("*")
+    return sweep_jobs("client", jobs, lambda d: collect_client_job(d, options))
+
+
+def collect_client_job(d, options):
+    total = 0
+    if d.is_symlink() or not d.is_dir() or not re.fullmatch("[a-f0-9]{32}", d.name):
+        return 0
+    if not ((d / "input.zip").exists() or (d / "temporary-artifacts.json").exists()):
+        return 0
+    with (d / "client.lock").open("a") as lock:
+        if not try_lock(lock):
+            return 0
+        marker = d / "temporary-artifacts.json"
+        archive = d / "input.zip"
+        age = options.get("older_than")
+        ttl = 3 * DAY if age is None else age
+        paths = []
+        if archive.exists():
+            sent = (d / "transfer.json").exists()
+            minimum = ttl if options.get("include_unreceived") else max(ttl, 3 * DAY)
+            if sent or expired(archive.stat().st_mtime, minimum):
+                paths.append((archive, "input_purged"))
+        artifacts = d / "artifacts"
+        if marker.exists() and artifacts.is_dir() and not artifacts.is_symlink():
+            owner = read(marker)
+            identity = artifacts.stat()
+            if ([identity.st_dev, identity.st_ino] == owner["identity"] and
+                    expired(owner["published"], ttl)):
+                paths.append((artifacts, "artifacts_purged"))
+        for path, key in paths:
+            if options.get("report_size"):
+                total += payload_size(path)
+            if not options.get("dry_run"):
+                purged = d / "purged.json"
+                fields = read(purged) if purged.exists() else {}
+                save(purged, fields | {key: time.time()})
+                discard(path)
+                if key == "artifacts_purged":
+                    marker.unlink(missing_ok=True)
+    return total
+
+
 def project_config(base):
     path = base / "outload.toml"
     if path.is_file():
@@ -456,7 +641,7 @@ def check_destination(dest):
         raise ValueError("choose a new destination directory under an existing parent")
 
 
-def snapshot(args):
+def snapshot(args, d):
     start = time.monotonic()
     base = Path.cwd().resolve()
     config = project_config(base)
@@ -473,9 +658,6 @@ def snapshot(args):
     task = dict(command=command, outputs=strings(spec.get("outputs", [])),
                 cpu=positive(spec["cpu"]) if "cpu" in spec else 100 * positive(spec.get("slots", 1)),
                 project=config.get("project", {}).get("name", base.name), task=args.task, lane=hashlib.sha256(identity.encode()).hexdigest())
-    jid = uuid.uuid4().hex
-    d = clientdir(jid)
-    d.mkdir(parents=True)
     with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("task.json", json.dumps(task))
         git_inputs = "inputs" not in spec
@@ -489,12 +671,28 @@ def snapshot(args):
         pack(z, base, inputs, "src/", exclude, git_inputs=git_inputs)
     save(d / "receipt.json", dict(host=args.host, has_outputs=bool(task["outputs"]), input_sha256=digest(d / "input.zip"), prepare_seconds=time.monotonic()-start,
                                   upload_bytes=(d / "input.zip").stat().st_size))
-    print(jid, flush=True)
-    return jid
+    print(d.name, flush=True)
 
 
 def client(args):
     default = ROOT / "default-host.json"
+    if args.action == "gc":
+        options = {key: getattr(args, key) for key in ("older_than", "dry_run", "include_unreceived")}
+        options["report_size"] = True
+        result = {}
+        host = args.host or (read(default) if default.exists() else None)
+        if not args.client_only:
+            if not host:
+                raise ValueError("register a worker, pass --host, or use --client-only")
+            with tempfile.TemporaryFile() as stream:
+                call(host, "gc", json.dumps(options), stdout=stream)
+                stream.seek(0)
+                result.update(json.load(stream))
+        if not args.worker_only:
+            result.update(client_gc(options))
+        print(json.dumps(result | {"dry_run": args.dry_run}))
+        return int(bool(result.get("client_errors") or result.get("worker_errors")))
+    periodic("client", lambda: client_gc({}))
     if args.action == "register":
         save(default, args.host)
         return
@@ -534,12 +732,67 @@ def client(args):
             )
             with SCRIPT.open("rb") as src:
                 channel(args.host, install, stdin=src)
-        policy = dict(capacity=capacity, min_free_gib=args.min_free_gib,
+        policy = dict(capacity=capacity, received_ttl=args.received_ttl or None,
+                      unreceived_ttl=args.unreceived_ttl or None, min_free_gib=args.min_free_gib,
                       max_load=args.max_load, pause_on_memory_pressure=args.pause_on_memory_pressure)
         call(args.host, "setup", json.dumps(policy))
         return
-    jid = snapshot(args) if args.action in {"submit", "run"} else args.job
+    new = args.action in {"submit", "run"}
+    jid = uuid.uuid4().hex if new else args.job
     d = clientdir(jid)
+    if new:
+        d.mkdir(parents=True)
+    if new or args.action in {"resume", "receive", "release"}:
+        with (d / "client.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if new:
+                try:
+                    snapshot(args, d)
+                except Exception:
+                    if not (d / "receipt.json").exists():
+                        shutil.rmtree(d)
+                    raise
+            return client_job(args, jid, d)
+    return client_job(args, jid, d)
+
+
+def receive_files(host, jid, d, destination, *, temporary=False):
+    dest = Path(destination).absolute()
+    check_destination(dest)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        started = time.monotonic()
+        archive = Path(tmp) / "archive"
+        with archive.open("wb") as f:
+            call(host, "result", jid, stdout=f)
+        download_seconds = time.monotonic() - started
+        stage = Path(tmp) / "files"
+        stage.mkdir()
+        with zipfile.ZipFile(archive) as z:
+            unpack(z, stage)
+        if temporary:
+            identity = stage.stat()
+            save(d / "temporary-artifacts.json", {
+                "published": time.time(), "identity": [identity.st_dev, identity.st_ino],
+            })
+        elif dest == d / "artifacts":
+            (d / "temporary-artifacts.json").unlink(missing_ok=True)
+        stage.rename(dest)
+        save(d / "received.json", dict(destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
+
+
+def confirm_delivery(host, jid, release, *, required=False):
+    action = "release" if release else "ack"
+    try:
+        call(host, action, jid)
+    except subprocess.CalledProcessError:
+        print(f"outload: files are published; worker did not confirm {action}.", file=sys.stderr)
+        if release:
+            print(f"Retry cleanup with outload release {jid}. For an older worker, run setup first.", file=sys.stderr)
+        if required:
+            raise
+
+
+def client_job(args, jid, d):
     receipt = read(d / "receipt.json")
     host = receipt["host"]
     if args.action in {"submit", "resume", "run"}:
@@ -551,46 +804,45 @@ def client(args):
             if known is not None:
                 if known != receipt["input_sha256"]:
                     raise ValueError("worker has different input for this job ID")
+                if not (d / "transfer.json").exists():
+                    save(d / "transfer.json", {"confirmed": time.time()})
+                (d / "input.zip").unlink(missing_ok=True)
+                call(host, "status", jid)
                 return
+        if not (d / "input.zip").exists():
+            raise ValueError(f"job {jid} input archive is unavailable after cleanup; submit a new job")
         started = time.monotonic()
         with (d / "input.zip").open("rb") as src:
             call(host, "submit", jid, stdin=src, stdout=subprocess.DEVNULL)
         save(d / "transfer.json", dict(upload_seconds=time.monotonic() - started))
+        (d / "input.zip").unlink(missing_ok=True)
         if args.action == "run":
             def follow(action, **options):
-                return client(argparse.Namespace(action=action, job=jid, **options))
+                return client_job(argparse.Namespace(action=action, job=jid, **options), jid, d)
             code = follow("wait")
             follow("logs")
             if receipt["has_outputs"] and code != 130:
                 destination = args.dest or str(d / "artifacts")
                 try:
-                    follow("receive", dest=destination)
+                    receive_files(host, jid, d, destination, temporary=args.dest is None)
                 except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
                     if not code:
                         raise
                     print(f"Could not receive artifacts for {jid}: {error}", file=sys.stderr)
                     return code
-                print(f"Artifacts: {destination}", file=sys.stderr)
+                retention = " (temporary, kept for 3d)" if args.dest is None else ""
+                print(f"Artifacts: {destination}{retention}", file=sys.stderr)
+                confirm_delivery(host, jid, release=not args.keep)
             return code
+    elif args.action == "release":
+        call(host, "release", jid)
     elif args.action == "cancel":
         call(host, "cancel", jid)
     elif args.action == "logs":
         call(host, "logs", jid)
     elif args.action == "receive":
-        dest = Path(args.dest).absolute()
-        check_destination(dest)
-        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-            started = time.monotonic()
-            archive = Path(tmp) / "archive"
-            with archive.open("wb") as f:
-                call(host, "result", jid, stdout=f)
-            download_seconds = time.monotonic() - started
-            stage = Path(tmp) / "files"
-            stage.mkdir()
-            with zipfile.ZipFile(archive) as z:
-                unpack(z, stage)
-            stage.rename(dest)
-            save(d / "received.json", dict(destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
+        receive_files(host, jid, d, args.dest)
+        confirm_delivery(host, jid, args.release, required=args.release)
     else:
         while True:
             with tempfile.TemporaryFile() as f:
@@ -601,6 +853,8 @@ def client(args):
                 info.update(receipt, received=(d / "received.json").exists())
                 if (d / "transfer.json").exists():
                     info.update(read(d / "transfer.json"))
+                if (d / "purged.json").exists():
+                    info["client_purged"] = read(d / "purged.json")
                 if (d / "received.json").exists():
                     info["receipt"] = read(d / "received.json")
                 print(json.dumps(info))
@@ -623,6 +877,16 @@ def main():
     setup.add_argument("--max-load", type=int, default=0)
     setup.add_argument("--pause-on-memory-pressure", action=argparse.BooleanOptionalAction)
     commands.add_parser("register").add_argument("host")
+    setup.add_argument("--received-ttl", type=duration, default=DAY)
+    setup.add_argument("--unreceived-ttl", type=duration, default=3 * DAY)
+    gc = commands.add_parser("gc")
+    gc.add_argument("--host")
+    gc.add_argument("--older-than", type=duration)
+    gc.add_argument("--dry-run", action="store_true")
+    gc.add_argument("--include-unreceived", action="store_true")
+    scope = gc.add_mutually_exclusive_group()
+    scope.add_argument("--worker-only", action="store_true")
+    scope.add_argument("--client-only", action="store_true")
     stats = commands.add_parser("stats")
     stats.add_argument("task", nargs="?")
     stats.add_argument("--host")
@@ -632,11 +896,13 @@ def main():
         sub.add_argument("--host")
         if name == "run":
             sub.add_argument("--dest")
-    for name in ("resume", "status", "wait", "logs", "receive", "cancel"):
+            sub.add_argument("--keep", action="store_true")
+    for name in ("resume", "status", "wait", "logs", "receive", "release", "cancel"):
         sub = commands.add_parser(name)
         sub.add_argument("job")
         if name == "receive":
             sub.add_argument("dest")
+            sub.add_argument("--release", action="store_true")
     if sys.version_info < (3, 11):
         raise ValueError("outload requires Python 3.11 or newer")
     os.umask(0o077)
@@ -647,6 +913,7 @@ def main():
     if sys.argv[1:2] == ["_schedule"]:
         con = db()
         while dispatch(con, int(sys.argv[2])):
+            periodic("worker", lambda: worker_gc(con, {}, automatic=True))
             time.sleep(0.4)
         return
     if sys.argv[1:2] == ["_run"]:
