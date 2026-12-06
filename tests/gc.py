@@ -39,6 +39,13 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
 command = ["cp", "data", "report"]
 inputs = ["data"]
 outputs = ["report"]
+[tasks.empty]
+command = ["true"]
+inputs = []
+[tasks.fail]
+command = ["sh", "-c", "echo diagnostics > report; exit 17"]
+inputs = []
+outputs = ["report"]
 [tasks.hold]
 command = ["sleep", "30"]
 inputs = []
@@ -161,6 +168,34 @@ inputs = []
         assert old_result.exists()
         cmd("gc", "--host", "local", "--worker-only", extra=legacy_env)
         assert not old_result.exists()
+        assert cmd("gc", "--older-than", "3", ok=False).returncode == 2
+        empty = cmd("run", "empty").stdout.splitlines()[0]
+        assert not list((home / "jobs" / empty).glob("*.zip"))
+        failed = cmd("run", "fail", "--host", "shim", extra=shim, ok=False)
+        jid = failed.stdout.splitlines()[0]
+        assert failed.returncode == 17
+        assert (home / "client" / jid / "artifacts/report").read_text().strip() == "diagnostics"
+        assert not (home / "jobs" / jid / "result.zip").exists()
+        success = cmd("run", "build", "--host", "shim", extra=shim | {"DROP": "release"})
+        assert "Retry cleanup" in success.stderr
+
+        # One unreadable record must not prevent collection of independent jobs.
+        good = cmd("run", "build", "--keep").stdout.splitlines()[0]
+        bad = home / "client" / empty
+        (bad / "artifacts").mkdir()
+        (bad / "temporary-artifacts.json").write_text("broken")
+        missing = cmd("submit", "build").stdout.strip()
+        cmd("wait", missing)
+        (home / "jobs" / missing).rename(repo / "missing-job")
+        partial = cmd("gc", "--older-than", "0", "--include-unreceived", ok=False)
+        counts = json.loads(partial.stdout)
+        assert partial.returncode and counts["client_errors"] == counts["worker_errors"] == 1
+        assert not (home / "client" / good / "artifacts").exists()
+        assert not (home / "jobs" / good / "result.zip").exists()
+        (home / "client-gc.lock").write_text("broken")
+        cmd("register", "local")
+        assert float((home / "client-gc.lock").read_text()) > 0
+        assert (bad / "artifacts").is_dir()
         print("PASS: immediate release, lost replies, locks, retention clocks, local ownership and byte counts")
 
 

@@ -32,10 +32,12 @@ DAY = 86400
 
 
 def duration(value):
-    match = re.fullmatch(r"(\d+)([dhms]?)", value)
+    if value == "0":
+        return 0
+    match = re.fullmatch(r"(\d+)([dhms])", value)
     if not match:
         raise argparse.ArgumentTypeError("expected a duration such as 3d, 24h or 0")
-    return int(match[1]) * {"d": DAY, "h": 3600, "m": 60, "s": 1, "": 1}[match[2]]
+    return int(match[1]) * {"d": DAY, "h": 3600, "m": 60, "s": 1}[match[2]]
 
 
 def save(path, value):
@@ -254,6 +256,17 @@ def collect_job(con, jid, policy, options):
     return size
 
 
+def sweep_jobs(side, jobs, collect):
+    total = failures = 0
+    for job in jobs:
+        try:
+            total += collect(job)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+            failures += 1
+            print(f"outload: {side} cleanup deferred for {job}: {error}", file=sys.stderr)
+    return {side + "_bytes": total, side + "_errors": failures}
+
+
 def worker_gc(con, options, *, automatic=False):
     record = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
     policy = json.loads(record[0]) if record else {}
@@ -261,7 +274,8 @@ def worker_gc(con, options, *, automatic=False):
                AND (input_purged IS NULL OR result_purged IS NULL)"""
     if automatic:
         query += " AND (has_outputs IS NOT NULL OR released IS NOT NULL)"
-    return sum(collect_job(con, row["id"], policy, options) for row in con.execute(query).fetchall())
+    ids = [row["id"] for row in con.execute(query)]
+    return sweep_jobs("worker", ids, lambda jid: collect_job(con, jid, policy, options))
 
 
 def periodic(name, sweep):
@@ -271,8 +285,11 @@ def periodic(name, sweep):
             if not try_lock(lock):
                 return
             lock.seek(0)
-            last = lock.read()
-            if last and 0 <= time.time() - float(last) < 300:
+            try:
+                last = float(lock.read())
+            except ValueError:
+                last = 0
+            if 0 <= time.time() - last < 300:
                 return
             sweep()
             lock.seek(0)
@@ -491,7 +508,7 @@ def worker(action, arg):
         print(json.dumps(dict(summary=list(map(dict, rows)), recent=list(map(dict, history)))))
         return
     if action == "gc":
-        print(json.dumps({"worker_bytes": worker_gc(con, json.loads(arg))}))
+        print(json.dumps(worker_gc(con, json.loads(arg))))
         return
     directory = jobdir(arg)
     if action == "cancel":
@@ -568,42 +585,46 @@ def clientdir(jid):
 
 
 def client_gc(options):
+    jobs = (ROOT / "client").glob("*")
+    return sweep_jobs("client", jobs, lambda d: collect_client_job(d, options))
+
+
+def collect_client_job(d, options):
     total = 0
-    for d in (ROOT / "client").glob("*"):
-        if d.is_symlink() or not d.is_dir() or not re.fullmatch("[a-f0-9]{32}", d.name):
-            continue
-        if not ((d / "input.zip").exists() or (d / "temporary-artifacts.json").exists()):
-            continue
-        with (d / "client.lock").open("a") as lock:
-            if not try_lock(lock):
-                continue
-            marker = d / "temporary-artifacts.json"
-            archive = d / "input.zip"
-            age = options.get("older_than")
-            ttl = 3 * DAY if age is None else age
-            paths = []
-            if archive.exists():
-                sent = (d / "transfer.json").exists()
-                minimum = ttl if options.get("include_unreceived") else max(ttl, 3 * DAY)
-                if sent or expired(archive.stat().st_mtime, minimum):
-                    paths.append((archive, "input_purged"))
-            artifacts = d / "artifacts"
-            if marker.exists() and artifacts.is_dir() and not artifacts.is_symlink():
-                owner = read(marker)
-                identity = artifacts.stat()
-                if ([identity.st_dev, identity.st_ino] == owner["identity"] and
-                        expired(owner["published"], ttl)):
-                    paths.append((artifacts, "artifacts_purged"))
-            for path, key in paths:
-                if options.get("report_size"):
-                    total += payload_size(path)
-                if not options.get("dry_run"):
-                    purged = d / "purged.json"
-                    fields = read(purged) if purged.exists() else {}
-                    save(purged, fields | {key: time.time()})
-                    discard(path)
-                    if key == "artifacts_purged":
-                        marker.unlink(missing_ok=True)
+    if d.is_symlink() or not d.is_dir() or not re.fullmatch("[a-f0-9]{32}", d.name):
+        return 0
+    if not ((d / "input.zip").exists() or (d / "temporary-artifacts.json").exists()):
+        return 0
+    with (d / "client.lock").open("a") as lock:
+        if not try_lock(lock):
+            return 0
+        marker = d / "temporary-artifacts.json"
+        archive = d / "input.zip"
+        age = options.get("older_than")
+        ttl = 3 * DAY if age is None else age
+        paths = []
+        if archive.exists():
+            sent = (d / "transfer.json").exists()
+            minimum = ttl if options.get("include_unreceived") else max(ttl, 3 * DAY)
+            if sent or expired(archive.stat().st_mtime, minimum):
+                paths.append((archive, "input_purged"))
+        artifacts = d / "artifacts"
+        if marker.exists() and artifacts.is_dir() and not artifacts.is_symlink():
+            owner = read(marker)
+            identity = artifacts.stat()
+            if ([identity.st_dev, identity.st_ino] == owner["identity"] and
+                    expired(owner["published"], ttl)):
+                paths.append((artifacts, "artifacts_purged"))
+        for path, key in paths:
+            if options.get("report_size"):
+                total += payload_size(path)
+            if not options.get("dry_run"):
+                purged = d / "purged.json"
+                fields = read(purged) if purged.exists() else {}
+                save(purged, fields | {key: time.time()})
+                discard(path)
+                if key == "artifacts_purged":
+                    marker.unlink(missing_ok=True)
     return total
 
 
@@ -668,9 +689,9 @@ def client(args):
                 stream.seek(0)
                 result.update(json.load(stream))
         if not args.worker_only:
-            result["client_bytes"] = client_gc(options)
+            result.update(client_gc(options))
         print(json.dumps(result | {"dry_run": args.dry_run}))
-        return
+        return int(bool(result.get("client_errors") or result.get("worker_errors")))
     periodic("client", lambda: client_gc({}))
     if args.action == "register":
         save(default, args.host)
@@ -725,9 +746,50 @@ def client(args):
         with (d / "client.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if new:
-                snapshot(args, d)
+                try:
+                    snapshot(args, d)
+                except Exception:
+                    if not (d / "receipt.json").exists():
+                        shutil.rmtree(d)
+                    raise
             return client_job(args, jid, d)
     return client_job(args, jid, d)
+
+
+def receive_files(host, jid, d, destination, *, temporary=False):
+    dest = Path(destination).absolute()
+    check_destination(dest)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        started = time.monotonic()
+        archive = Path(tmp) / "archive"
+        with archive.open("wb") as f:
+            call(host, "result", jid, stdout=f)
+        download_seconds = time.monotonic() - started
+        stage = Path(tmp) / "files"
+        stage.mkdir()
+        with zipfile.ZipFile(archive) as z:
+            unpack(z, stage)
+        if temporary:
+            identity = stage.stat()
+            save(d / "temporary-artifacts.json", {
+                "published": time.time(), "identity": [identity.st_dev, identity.st_ino],
+            })
+        elif dest == d / "artifacts":
+            (d / "temporary-artifacts.json").unlink(missing_ok=True)
+        stage.rename(dest)
+        save(d / "received.json", dict(destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
+
+
+def confirm_delivery(host, jid, release, *, required=False):
+    action = "release" if release else "ack"
+    try:
+        call(host, action, jid)
+    except subprocess.CalledProcessError:
+        print(f"outload: files are published; worker did not confirm {action}.", file=sys.stderr)
+        if release:
+            print(f"Retry cleanup with outload release {jid}. For an older worker, run setup first.", file=sys.stderr)
+        if required:
+            raise
 
 
 def client_job(args, jid, d):
@@ -762,7 +824,7 @@ def client_job(args, jid, d):
             if receipt["has_outputs"] and code != 130:
                 destination = args.dest or str(d / "artifacts")
                 try:
-                    follow("receive", dest=destination, temporary=args.dest is None, release=False)
+                    receive_files(host, jid, d, destination, temporary=args.dest is None)
                 except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
                     if not code:
                         raise
@@ -770,13 +832,7 @@ def client_job(args, jid, d):
                     return code
                 retention = " (temporary, kept for 3d)" if args.dest is None else ""
                 print(f"Artifacts: {destination}{retention}", file=sys.stderr)
-                if not args.keep:
-                    try:
-                        follow("release")
-                    except subprocess.CalledProcessError:
-                        print(f"Retry cleanup with outload release {jid}", file=sys.stderr)
-                        if not code:
-                            raise
+                confirm_delivery(host, jid, release=not args.keep)
             return code
     elif args.action == "release":
         call(host, "release", jid)
@@ -785,34 +841,8 @@ def client_job(args, jid, d):
     elif args.action == "logs":
         call(host, "logs", jid)
     elif args.action == "receive":
-        dest = Path(args.dest).absolute()
-        check_destination(dest)
-        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-            started = time.monotonic()
-            archive = Path(tmp) / "archive"
-            with archive.open("wb") as f:
-                call(host, "result", jid, stdout=f)
-            download_seconds = time.monotonic() - started
-            stage = Path(tmp) / "files"
-            stage.mkdir()
-            with zipfile.ZipFile(archive) as z:
-                unpack(z, stage)
-            if getattr(args, "temporary", False):
-                identity = stage.stat()
-                save(d / "temporary-artifacts.json", {
-                    "published": time.time(), "identity": [identity.st_dev, identity.st_ino],
-                })
-            elif dest == d / "artifacts":
-                (d / "temporary-artifacts.json").unlink(missing_ok=True)
-            stage.rename(dest)
-            save(d / "received.json", dict(destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
-        if args.release:
-            call(host, "release", jid)
-        else:
-            try:
-                call(host, "ack", jid)
-            except subprocess.CalledProcessError:
-                print("outload: could not confirm receipt on worker; local files are available", file=sys.stderr)
+        receive_files(host, jid, d, args.dest)
+        confirm_delivery(host, jid, args.release, required=args.release)
     else:
         while True:
             with tempfile.TemporaryFile() as f:
