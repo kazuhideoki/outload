@@ -34,7 +34,9 @@ if args.phase == "before":
     shim.write_text('#!/bin/sh\nexec /usr/bin/ssh -4 -o HostName="$BRIDGE_IP" "$@"\n')
     shim.chmod(0o700)
     env.update(BRIDGE_IP=args.bridge_ip, PATH=str(root)+":"+env["PATH"])
-    print(connection(["ssh","-4","-o","HostName="+args.bridge_ip]))
+    actual = connection(["ssh","-4","-o","HostName="+args.bridge_ip])
+    if actual.split()[2] != args.bridge_ip:
+        raise ValueError("SSH did not use the requested bridge address")
     jid = call("submit","cable","--host",args.host)
     (root/"jid").write_text(jid)
     (root/"original.zip").write_bytes((repo/"sample.zip").read_bytes())
@@ -48,7 +50,6 @@ else:
     if probe.returncode == 0:
         raise SystemExit("Bridge address still reachable")
     actual = connection(["ssh","-o","ConnectTimeout=8"])
-    print(actual, flush=True)
     peer = actual.split()[2]
     if peer.startswith("fe80:"):
         local = actual.split()[0].split("%")[0]
@@ -56,7 +57,8 @@ else:
         scope = re.search(re.escape(local) + r"%(\w+)", config)[1]
         peer = peer.split("%")[0] + "%" + scope
     family = ["-inet6"] if ":" in peer else []
-    print(subprocess.check_output(["route","-n","get",*family,peer],text=True))
+    route = subprocess.check_output(["route","-n","get",*family,peer], text=True)
+    print("Recovery interface:", re.search(r"interface: (\S+)", route)[1])
     jid = (root/"jid").read_text()
     call("resume",jid)
     for name in ["first","second"]:

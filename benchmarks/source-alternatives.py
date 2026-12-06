@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             with tempfile.TemporaryFile() as counter:
                                 subprocess.run(["tar","-cf","-","-C",str(frozen),"."], stdout=counter, check=True)
                                 payload = counter.tell()
-                        print(json.dumps(dict(ip=ip, interface=re.search(r"interface: (\S+)",route)[1],
+                        print(json.dumps(dict(interface=re.search(r"interface: (\S+)",route)[1],
                                               trial=trial, mode=mode, change=change, freeze=freeze,
                                               elapsed=elapsed, cpu=used_cpu,
                                               bytes=payload)), flush=True)

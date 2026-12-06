@@ -111,7 +111,9 @@ def run(args):
                                 if p.returncode:
                                     raise RuntimeError(p.stderr.decode())
                                 b = json.loads(p.stderr.splitlines()[-1])
-                                assert b["connection"].split()[2] == ip
+                                connection = b.pop("connection")
+                                if connection.split()[2] != ip:
+                                    raise ValueError("SSH connected to an unexpected address")
                                 if direction == "up":
                                     assert a["sha"] == b["sha"]
                                 else:
