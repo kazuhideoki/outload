@@ -20,6 +20,48 @@ outload stats example
 
 Setup captures the worker account's login-shell PATH for task commands. It defaults to 100 CPU units per logical CPU. For example, `outload setup build-mac --cpu-budget 800` reserves at most eight cores' worth of estimated CPU for outload. Set `--host other-mac` on a single request to override the registered default. Saved jobs always use their original destination. Use `--host local` explicitly for local testing.
 
+## Run a command without a task file
+
+After setup and registration, prefix a noninteractive command with `outload exec --`.
+Keep a single test or quick lint local. Offload full suites, clean builds and jobs
+that compete with other worktrees. Prefer a repository's established workflow
+when it prepares private inputs, signs or publishes results.
+
+```sh
+outload exec -- cargo test --workspace
+outload exec --output reports --dest ./coverage-result -- make coverage
+outload exec --dry-run -- make test
+```
+
+Exec snapshots the Git worktree root and runs in the caller's relative directory.
+An empty lane must have the tools and inputs needed by the command. Each worktree
+shares a default lane and reserves 100 CPU units per job. Use `--lane` or `--cpu`
+to override. Argument boundaries are preserved, including a command's own `--`.
+The client prints the combined command log to stdout after completion and the
+job ID, outcome and artifact destination to stderr. A task exit code is returned
+after successful transport. Use the diagnostic, not the exit code, to decide how to recover.
+
+`--output` paths are relative to the invocation directory, and can be repeated.
+For example, from `frontend/`, `--output dist --dest ./result` publishes
+`frontend/result/dist` on the client. The destination must be new and its parent
+must exist. The default is a temporary delivery retained for three days. Use
+`--keep` to allow another receipt before worker expiry.
+
+Place shared input exclusions in `[project].exclude` at the Git root.
+Exec applies them from every subdirectory, then adds repeatable `--exclude`
+patterns. Named tasks combine the project and task exclusions in their own config.
+Promote private paths from existing task-specific exclusions before using exec.
+Patterns match the relative path or its ancestors, using case-sensitive fnmatch.
+Use `--dry-run` to list selected files, their total uncompressed size (including
+link target text), outputs and defaults without a worker or client state.
+
+Root-level commands can use an existing worker. Update the worker using
+`outload setup HOST` with its current policy options to enable subdirectory
+execution. If readiness fails before sending any bytes, exec reports
+`NOT submitted`. If acceptance is uncertain, use the printed job ID with
+`outload resume ID`. Once accepted, retry the interrupted wait, logs, receipt
+or release operation shown by the CLI.
+
 ## Add a task
 
 Create `outload.toml` in the directory where you run the CLI:
@@ -90,4 +132,4 @@ Existing `outload.json` tasks and receipts are supported. TOML takes precedence.
 
 ## Verification
 
-Run `python3 tests/archive.py` for input and result compression coverage. Run `python3 tests/gc.py` for local retention and fault-injection coverage. Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).
+Run `python3 tests/exec.py` for ad-hoc execution and simulated SSH recovery. Run `python3 tests/archive.py` for input and result compression coverage. Run `python3 tests/gc.py` for local retention and fault-injection coverage. Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).
