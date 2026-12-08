@@ -81,6 +81,7 @@ command = ["sleep", "120"]
         stats = json.loads(run("stats", "build").stdout)
         assert stats["summary"][0]["samples"] >= 2
         recent = stats["recent"][0]
+        assert recent["cpu_source"] == "explicit" and recent["requested_cpu"] == 180 and recent["reserved_cpu"] == 150
         assert recent["cpu_seconds"] > 0 and recent["elapsed"] > 0 and recent["measured_cpu"] > 0
 
         first = run("submit", "sleep").stdout.strip()

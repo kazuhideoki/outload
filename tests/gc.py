@@ -192,8 +192,17 @@ inputs = []
         cmd("release", kept)
         assert "purged" in cmd("receive", kept, repo / "again", ok=False).stderr
         assert json.loads(cmd("resume", kept).stdout)["released"]
-        assert json.loads(cmd("stats", "build").stdout)["summary"][0]["samples"] == 4
+        stats = json.loads(cmd("stats", "build", "--limit", "1").stdout)
+        assert stats["summary"][0]["samples"] == 4 and len(stats["recent"]) == 1
+        row = stats["recent"][0]
+        assert row["id"] == kept and row["mode"] == "task" and len(row["command_key"]) == 64
+        assert row["input_bytes"] > 0 and row["result_bytes"] == row["download_bytes"] > 0
+        assert all(row[key] >= 0 for key in ("prepare_seconds", "upload_seconds", "queue_seconds",
+                                             "elapsed", "worker_seconds", "download_seconds"))
+
         cmd("cancel", queued)
+        cancelled = json.loads(cmd("stats", "waiting").stdout)["recent"][0]
+        assert cancelled["reserved_cpu"] is None and cancelled["queue_seconds"] >= 0
         cmd("cancel", hold)
         assert cmd("wait", hold, ok=False).returncode == 130
         assert not (home / "jobs" / queued / "input.zip").exists()

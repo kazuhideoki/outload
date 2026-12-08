@@ -45,6 +45,24 @@ def main():
         assert preview["files"] == ["lockfile"] and preview["cwd"] == "frontend"
         assert preview["command"] == ["echo", "--", ""] and not state.exists()
 
+        def preview_command(*argv, cwd=sub):
+            return json.loads(run("exec", "--dry-run", "--", *argv, cwd=cwd).stdout)
+
+        for argv, label in [(("make", "check-ui"), "make check-ui"),
+                            (("python3", "tests/gc.py"), "python3 tests/gc.py"),
+                            (("sh", "-c", "echo token"), "sh"),
+                            (("make", "KEY=value"), "make"), (("cat", "/etc/hosts"), "cat")]:
+            assert preview_command(*argv)["command_label"] == label
+        key = preview_command("make", "check-ui")["command_key"]
+        assert key != preview_command("make", "package")["command_key"]
+        assert key != preview_command("make", "check-ui", cwd=second)["command_key"]
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "--allow-empty", "-qm", "fixture"], cwd=first, check=True)
+        linked = root / "linked"
+        subprocess.run(["git", "worktree", "add", "-q", "--detach", linked], cwd=first, check=True)
+        (linked / "frontend").mkdir()
+        assert preview_command("make", "check-ui", cwd=linked / "frontend")["command_key"] == key
+
         run("setup", host, "--cpu-budget", "300", "--no-pause-on-memory-pressure")
         run("register", host)
         assert "recursive" in run("exec", "--", "true", extra={"OUTLOAD_EXECUTING": "1"}, code=1).stderr
@@ -58,8 +76,18 @@ def main():
         assert sorted(failed.stdout.splitlines()) == ["['--', '']", "remote stderr"]
         assert (sub / "delivered/report").read_text() == "first"
         jid = job(failed)
+        row = json.loads(run("stats", "--project", "--limit", "1").stdout)["recent"][0]
+        assert row["id"] == jid and row["cpu_source"] == "default" and row["command_label"] == "python3"
+        assert row["cwd"] == "frontend" and row["mode"] == "exec" and row["ready_seconds"] >= 0
+        assert script not in json.dumps(row) and script not in (state / "client" / jid / "receipt.json").read_text()
         run("receive", jid, "again")
         assert (sub / "again/report").read_text() == "first"
+
+        for argument in ("first", "second"):
+            run("exec", "--", "echo", "--", argument)
+        groups = json.loads(run("stats", "--project", "--limit", "1").stdout)
+        echoes = [item for item in groups["summary"] if item["command_label"] == "echo"]
+        assert len(groups["recent"]) == 1 and len({item["command_key"] for item in echoes}) == 2
 
         # Ready cache, serial access within a worktree, parallel work across repos.
         run("exec", "--", "sh", "-c", "mkdir -p target; touch target/ready", cwd=first)
@@ -101,6 +129,7 @@ def transport(root, sub, run, job):
 for remote_command do :; done
 cd "$TEST_REMOTE" || exit 1
 export OUTLOAD_HOME="$TEST_REMOTE/.outload"
+export SSH_CONNECTION="127.0.0.1 12345 127.0.0.1 22"
 case "$TEST_FAULT:$remote_command" in
     offline:*|old:*submit-exec*) exit 255 ;;
     ack:*_worker\ submit*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
@@ -118,6 +147,8 @@ exec /bin/sh -c "$remote_command"
     assert "NOT submitted" in offline.stderr
     # Local setup in the isolated worker state avoids installing over a real remote.
     run("setup", "local", "--no-pause-on-memory-pressure", extra={"OUTLOAD_HOME": str(remote / ".outload")})
+    probe = json.loads(run("probe", "--host", "fake", extra=settings).stdout)
+    assert probe["ssh_connection"].split()[2] == "127.0.0.1" and probe["cpu_budget"] > 0
     options = ("exec", "--host", "fake", "--output", "result", "--keep")
     command = ("--", "sh", "-c", "echo done >result; echo ok")
     for fault in ("old", "offline", "ack", "wait", "logs", "receive", "release"):
@@ -142,6 +173,8 @@ exec /bin/sh -c "$remote_command"
             assert f"outload {fault} {jid}" in result.stderr
         run("wait", jid, extra=settings)
         before = json.loads(run("status", jid, extra=settings).stdout)
+        if fault != "ack":
+            assert before["ssh_connection"] == probe["ssh_connection"]
         if fault == "release":
             assert (sub / fault / "result").read_text() == "done\n"
             run("release", jid, extra=settings)
