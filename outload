@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import tomllib
 import uuid
 import zipfile
@@ -74,7 +75,7 @@ def strings(items):
     return items
 
 
-def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False):
+def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False, preview=None):
     seen = set()
 
     def add(path):
@@ -89,6 +90,9 @@ def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=Fal
             target = os.readlink(path)
             if os.path.isabs(target) or not path.resolve().is_relative_to(base):
                 raise ValueError(f"external symlink: {name}")
+            if preview is not None:
+                preview.append(name)
+                return
             entry = zipfile.ZipInfo(prefix + name)
             entry.create_system = 3
             entry.external_attr = (stat.S_IFLNK | 0o777) << 16
@@ -99,10 +103,14 @@ def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=Fal
         if path.is_dir():
             if git_inputs:
                 raise ValueError(f"select submodule inputs explicitly: {name}")
-            z.writestr(prefix + name + "/", b"")
+            if preview is None:
+                z.writestr(prefix + name + "/", b"")
             for child in sorted(path.iterdir()):
                 add(child)
         elif path.is_file():
+            if preview is not None:
+                preview.append(name)
+                return
             compression = zipfile.ZIP_STORED if path.suffix.lower() == ".zip" else z.compression
             z.write(path, prefix + name, compress_type=compression)
         elif not missing_ok or path.exists():
@@ -509,13 +517,20 @@ def run_job(jid, lockfd):
             unpack(z, source, "src/")
             refresh(source, work)
             discard(source)
+        workdir = work
+        if spec.get("cwd", ".") != ".":
+            for part in rel(spec["cwd"]).parts:
+                workdir = workdir / part
+                if workdir.is_symlink():
+                    raise ValueError("symlink in execution directory")
+                workdir.mkdir(exist_ok=True)
         policy = json.loads(con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()[0])
         env = dict(os.environ, OUTLOAD_CACHE=str(cache), OUTLOAD_JOB_ID=jid, OUTLOAD_EXECUTING="1",
                    PATH=policy.get("path", os.environ.get("PATH", os.defpath)))
         started = time.monotonic()
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
         if not (directory / "cancel").exists():
-            proc = subprocess.Popen(spec["command"], cwd=work, env=env, start_new_session=True, pass_fds=(lockfd,))
+            proc = subprocess.Popen(spec["command"], cwd=workdir, env=env, start_new_session=True, pass_fds=(lockfd,))
             while proc.poll() is None:
                 if (directory / "cancel").exists():
                     terminate_group(proc.pid)
@@ -530,7 +545,7 @@ def run_job(jid, lockfd):
             with con:
                 con.execute("UPDATE measurements SET cpu_seconds=?,elapsed=? WHERE id=?", (cpu, time.monotonic()-started, jid))
         with zipfile.ZipFile(directory / "result.tmp", "w", zipfile.ZIP_DEFLATED) as z:
-            pack(z, work, spec["outputs"], missing_ok=code != 0)
+            pack(z, workdir, spec["outputs"], missing_ok=code != 0)
         os.replace(directory / "result.tmp", directory / "result.zip")
     except Exception as exc:
         print(f"outload: {exc}", flush=True)
@@ -609,7 +624,7 @@ def worker(action, arg):
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
-    if action not in {"gc", "gc-prune", "ack", "release"}:
+    if action not in {"gc", "gc-prune", "ack", "release", "submit-exec"}:
         periodic("worker", lambda: worker_gc(con, {}, automatic=True))
     if action == "stats":
         where = "WHERE project=? AND task=?" if arg else ""
@@ -639,6 +654,11 @@ def worker(action, arg):
         if current == "queued":
             collect_job(con, arg, {}, {})
         return
+    if action == "submit-exec":
+        if not con.execute("SELECT 1 FROM host_policy WHERE id=1").fetchone():
+            raise ValueError("worker is not configured")
+        print(f"outload-ready {arg}", file=sys.stderr, flush=True)
+        action = "submit"
     if action == "submit":
         accept(con, arg)
     wake(con)
@@ -682,19 +702,77 @@ def worker(action, arg):
         raise ValueError("unknown worker action")
 
 
-def channel(host, remote, **kw):
+def ssh_command(host, remote):
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", host):
         raise ValueError("expected an SSH host alias")
-    subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", host, remote], check=True, **kw)
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote]
+
+
+def channel(host, remote, **kw):
+    subprocess.run(ssh_command(host, remote), check=True, **kw)
+
+
+def worker_command(host, action, arg, *, legacy_ready=False):
+    if host == "local":
+        return [sys.executable, SCRIPT, "_worker", action, arg]
+    interpreter = 'py=.outload/bin/python; if [ ! -x "$py" ]; then py=python3; fi; '
+    arguments = shlex.join([".outload/bin/outload", "_worker", action, arg])
+    # Root-level exec uses the original submit protocol on older installed workers.
+    if legacy_ready:
+        interpreter += f'test -r .outload/bin/outload || exit 1; echo "outload-ready {arg}" >&2; '
+    return ssh_command(host, interpreter + 'exec "$py" ' + arguments)
 
 
 def call(host, action, arg, **kw):
-    if host == "local":
-        subprocess.run([sys.executable, SCRIPT, "_worker", action, arg], check=True, **kw)
-    else:
-        interpreter = 'py=.outload/bin/python; if [ ! -x "$py" ]; then py=python3; fi; '
-        arguments = shlex.join([".outload/bin/outload", "_worker", action, arg])
-        channel(host, interpreter + 'exec "$py" ' + arguments, **kw)
+    subprocess.run(worker_command(host, action, arg), check=True, **kw)
+
+
+def send_exec(host, jid, directory, receipt):
+    started = time.monotonic()
+    legacy = host != "local" and receipt["cwd"] == "."
+    marker = f"outload-ready {jid}\n".encode()
+    ready = threading.Event()
+    done = threading.Event()
+    phase = directory / "send-state.json"
+    try:
+        command = worker_command(host, "submit" if legacy else "submit-exec", jid, legacy_ready=legacy)
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as proc:
+            def diagnostics():
+                try:
+                    for line in proc.stderr:
+                        if line == marker:
+                            ready.set()
+                            done.set()
+                        else:
+                            sys.stderr.buffer.write(line)
+                            sys.stderr.buffer.flush()
+                finally:
+                    done.set()
+
+            reader = threading.Thread(target=diagnostics)
+            reader.start()
+            try:
+                # Allow SSH startup and the worker database's 30-second lock timeout.
+                done.wait(45)
+                if not ready.is_set():
+                    raise ValueError(f"worker did not signal readiness; check connection and outload setup {host}")
+                save(phase, {"state": "sending"})
+                with (directory / "input.zip").open("rb") as src:
+                    shutil.copyfileobj(src, proc.stdin)
+                proc.stdin.close()
+                if proc.wait():
+                    raise ValueError("worker did not confirm submission")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                reader.join()
+        save(directory / "transfer.json", {"upload_seconds": time.monotonic() - started})
+    except (OSError, ValueError, KeyboardInterrupt) as error:
+        if phase.exists():
+            raise ValueError(f"MAY already be running; use outload resume {jid}") from error
+        raise ValueError(f"NOT submitted; local execution is safe. {error}") from error
 
 
 def clientdir(jid):
@@ -745,12 +823,15 @@ def collect_client_job(d, options):
     return total
 
 
-def project_config(base):
+def project_config(base, *, optional=False):
     path = base / "outload.toml"
-    if path.is_file():
+    if path.exists() or path.is_symlink():
         with path.open("rb") as f:
             return tomllib.load(f)
-    return read(base / "outload.json")
+    path = base / "outload.json"
+    if optional and not path.exists() and not path.is_symlink():
+        return {}
+    return read(path)
 
 
 def check_destination(dest):
@@ -761,34 +842,74 @@ def check_destination(dest):
 def snapshot(args, d):
     start = time.monotonic()
     base = Path.cwd().resolve()
-    config = project_config(base)
-    spec = config["tasks"][args.task]
-    if args.action == "run" and args.dest and spec.get("outputs"):
+    adhoc = args.action == "exec"
+    metadata = {}
+    if adhoc:
+        root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).rstrip("\n")
+        cwd = base.relative_to(Path(root).resolve()).as_posix()
+        base = Path(root).resolve()
+        config = project_config(base, optional=True)
+        command = args.command
+        lane = args.lane
+        label = Path(command[0]).name
+        if len(command) > 1 and command[1] in {"test", "build", "check", "lint", "run"}:
+            label += " " + command[1]
+        task_name = f"exec[{cwd}]: {label}"[:200]
+        common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=base, text=True).rstrip("\n")
+        key = json.dumps([os.uname().nodename, str((base / common).resolve()), cwd, command])
+        metadata = dict(mode="exec", cwd=cwd, command_key=hashlib.sha256(key.encode()).hexdigest(),
+                        cpu_explicit=args.cpu is not None, lane_name=lane)
+        spec = dict(outputs=args.output, exclude=args.exclude)
+        if args.cpu is not None:
+            spec["cpu"] = args.cpu
+    else:
+        config = project_config(base)
+        task_name = args.task
+        spec = config["tasks"][task_name]
+        command = strings(spec["command"])
+        lane = spec.get("lane", task_name)
+    outputs = strings(spec.get("outputs", []))
+    if adhoc:
+        for name in outputs:
+            rel(name)
+    if args.action in {"exec", "run"} and args.dest and outputs:
         check_destination(Path(args.dest).absolute())
-    command = strings(spec["command"])
     if not command:
         raise ValueError("empty command")
-    lane = spec.get("lane", args.task)
     if not isinstance(lane, str) or not lane:
         raise ValueError("expected nonempty lane")
     identity = json.dumps([os.uname().nodename, str(base), lane])
-    task = dict(command=command, outputs=strings(spec.get("outputs", [])),
+    project = config.get("project", {})
+    task = dict(command=command, outputs=outputs,
                 cpu=positive(spec["cpu"]) if "cpu" in spec else 100 * positive(spec.get("slots", 1)),
-                project=config.get("project", {}).get("name", base.name), task=args.task, lane=hashlib.sha256(identity.encode()).hexdigest())
+                project=project.get("name", base.name), task=task_name,
+                lane=hashlib.sha256(identity.encode()).hexdigest(), **metadata)
+    git_inputs = "inputs" not in spec
+    inputs = spec.get("inputs")
+    exclude = strings(project.get("exclude", [])) + strings(spec.get("exclude", []))
+    if git_inputs:
+        files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], cwd=base)
+        inputs = [os.fsdecode(f) for f in files.split(b"\0") if f and os.path.lexists(base / os.fsdecode(f))]
+        inputs = [name for name in inputs if not any(part in {"node_modules", "target", ".outload"}
+                  or part.startswith(".env") for part in Path(name).parts)]
+    if adhoc and args.dry_run:
+        files = []
+        pack(None, base, inputs, "src/", exclude, git_inputs=git_inputs, preview=files)
+        print(json.dumps(task | dict(dry_run=True, root=str(base), lane=lane, exclude=exclude, files=files,
+                                     file_count=len(files), total_bytes=sum((base / f).lstat().st_size for f in files))))
+        return
     with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("task.json", json.dumps(task))
-        git_inputs = "inputs" not in spec
-        inputs = spec.get("inputs")
-        exclude = strings(spec.get("exclude", []))
-        if git_inputs:
-            files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], cwd=base)
-            inputs = [os.fsdecode(f) for f in files.split(b"\0") if f and os.path.lexists(base / os.fsdecode(f))]
-            inputs = [name for name in inputs if not any(part in {"node_modules", "target", ".outload"}
-                      or part.startswith(".env") for part in Path(name).parts)]
         pack(z, base, inputs, "src/", exclude, git_inputs=git_inputs)
-    save(d / "receipt.json", dict(host=args.host, has_outputs=bool(task["outputs"]), input_sha256=digest(d / "input.zip"), prepare_seconds=time.monotonic()-start,
-                                  upload_bytes=(d / "input.zip").stat().st_size))
-    print(d.name, flush=True)
+    if adhoc:
+        metadata.update(project=task["project"], task=task_name, requested_cpu=task["cpu"])
+    save(d / "receipt.json", dict(host=args.host, has_outputs=bool(outputs), input_sha256=digest(d / "input.zip"),
+                                  prepare_seconds=time.monotonic()-start, upload_bytes=(d / "input.zip").stat().st_size,
+                                  **metadata))
+    if adhoc:
+        print(f"outload: job {d.name} (host={args.host}, lane={lane}, cwd={cwd})", file=sys.stderr, flush=True)
+    else:
+        print(d.name, flush=True)
 
 
 def client(args):
@@ -815,12 +936,13 @@ def client(args):
     if args.action == "register":
         save(default, args.host)
         return
-    if args.action in {"submit", "run", "stats"}:
+    if args.action in {"submit", "run", "exec", "stats"}:
         if args.action != "stats" and os.environ.get("OUTLOAD_EXECUTING") == "1":
             raise ValueError("recursive offload from a worker task")
         args.host = args.host or (read(default) if default.exists() else None)
         if not args.host:
-            raise ValueError("register a default worker or pass --host")
+            raise ValueError("NOT submitted; register a default worker or pass --host" if args.action == "exec"
+                             else "register a default worker or pass --host")
     if args.action == "stats":
         query = ""
         if args.task:
@@ -857,7 +979,7 @@ def client(args):
                       max_load=args.max_load, pause_on_memory_pressure=args.pause_on_memory_pressure)
         call(args.host, "setup", json.dumps(policy))
         return
-    new = args.action in {"submit", "run"}
+    new = args.action in {"submit", "run", "exec"}
     jid = uuid.uuid4().hex if new else args.job
     d = clientdir(jid)
     if new:
@@ -868,9 +990,12 @@ def client(args):
             if new:
                 try:
                     snapshot(args, d)
-                except Exception:
+                except (Exception, KeyboardInterrupt) as error:
                     if not (d / "receipt.json").exists():
                         shutil.rmtree(d)
+                    if args.action == "exec":
+                        detail = str(error) or "interrupted"
+                        raise ValueError(f"NOT submitted; {detail}") from error
                     raise
             return client_job(args, jid, d)
     return client_job(args, jid, d)
@@ -915,7 +1040,7 @@ def confirm_delivery(host, jid, release, *, required=False):
 def client_job(args, jid, d):
     receipt = read(d / "receipt.json")
     host = receipt["host"]
-    if args.action in {"submit", "resume", "run"}:
+    if args.action in {"submit", "resume", "run", "exec"}:
         if args.action == "resume":
             with tempfile.TemporaryFile() as f:
                 call(host, "lookup", jid, stdout=f)
@@ -931,29 +1056,63 @@ def client_job(args, jid, d):
                 return
         if not (d / "input.zip").exists():
             raise ValueError(f"job {jid} input archive is unavailable after cleanup; submit a new job")
-        started = time.monotonic()
-        with (d / "input.zip").open("rb") as src:
-            call(host, "submit", jid, stdin=src, stdout=subprocess.DEVNULL)
-        save(d / "transfer.json", dict(upload_seconds=time.monotonic() - started))
+        if receipt.get("mode") == "exec":
+            send_exec(host, jid, d, receipt)
+        else:
+            started = time.monotonic()
+            with (d / "input.zip").open("rb") as src:
+                call(host, "submit", jid, stdin=src, stdout=subprocess.DEVNULL)
+            save(d / "transfer.json", dict(upload_seconds=time.monotonic() - started))
         (d / "input.zip").unlink(missing_ok=True)
-        if args.action == "run":
-            def follow(action, **options):
-                return client_job(argparse.Namespace(action=action, job=jid, **options), jid, d)
-            code = follow("wait")
-            follow("logs")
-            if receipt["has_outputs"] and code != 130:
-                destination = args.dest or str(d / "artifacts")
-                try:
-                    receive_files(host, jid, d, destination, temporary=args.dest is None)
-                except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
-                    if not code:
-                        raise
-                    print(f"Could not receive artifacts for {jid}: {error}", file=sys.stderr)
-                    return code
-                retention = " (temporary, kept for 3d)" if args.dest is None else ""
-                print(f"Artifacts: {destination}{retention}", file=sys.stderr)
-                confirm_delivery(host, jid, release=not args.keep)
-            return code
+        if args.action in {"run", "exec"}:
+            adhoc = args.action == "exec"
+            destination = args.dest or str(d / "artifacts")
+            collect_outputs = receipt["has_outputs"]
+            step = "wait"
+            try:
+                if adhoc:
+                    info = poll_job(host, jid, wait=True)
+                    code = job_exit_code(info)
+                    collect_outputs = info["state"] in {"succeeded", "failed"}
+                else:
+                    code = client_job(argparse.Namespace(action="wait"), jid, d)
+                    collect_outputs = code != 130
+                step = "logs"
+                call(host, "logs", jid)
+                if receipt["has_outputs"] and collect_outputs:
+                    step = "receive"
+                    try:
+                        receive_files(host, jid, d, destination, temporary=args.dest is None)
+                    except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+                        if not code or adhoc:
+                            raise
+                        print(f"Could not receive artifacts for {jid}: {error}", file=sys.stderr)
+                        return code
+                    retention = " (temporary, kept for 3d)" if args.dest is None else ""
+                    print(f"Artifacts: {destination}{retention}", file=sys.stderr)
+                    step = "release" if not args.keep else "status"
+                    confirm_delivery(host, jid, release=not args.keep)
+                if adhoc:
+                    print(f"outload: job {jid} finished (exit={code})", file=sys.stderr)
+                return code
+            except (OSError, ValueError, KeyboardInterrupt, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+                if not adhoc:
+                    raise
+                commands = [f"outload {step} {jid}"]
+                if step == "wait":
+                    commands.append(f"outload logs {jid}")
+                if step in {"wait", "logs", "receive"} and receipt["has_outputs"] and collect_outputs:
+                    receive = ["outload", "receive", jid]
+                    if args.dest:
+                        receive.append(str(Path(args.dest).absolute()))
+                    if not args.keep:
+                        receive.append("--release")
+                    if step == "receive":
+                        commands.clear()
+                    commands.append(shlex.join(receive))
+                retry = ", then ".join(commands)
+                detail = str(error) or "interrupted"
+                raise ValueError(f"job accepted; retry with {retry} ({detail})") from error
     elif args.action == "release":
         call(host, "release", jid)
     elif args.action == "cancel":
@@ -961,32 +1120,45 @@ def client_job(args, jid, d):
     elif args.action == "logs":
         call(host, "logs", jid)
     elif args.action == "receive":
-        receive_files(host, jid, d, args.dest)
+        destination = args.dest or str(d / "artifacts")
+        receive_files(host, jid, d, destination, temporary=args.dest is None)
+        if args.dest is None:
+            print(f"Artifacts: {destination} (temporary, kept for 3d)", file=sys.stderr)
         confirm_delivery(host, jid, args.release, required=args.release)
     else:
-        while True:
-            with tempfile.TemporaryFile() as f:
-                call(host, "status", jid, stdout=f)
-                f.seek(0)
-                info = json.load(f)
-            if args.action == "status" or info["state"] in TERMINAL:
-                info.update(receipt, received=(d / "received.json").exists())
-                if (d / "transfer.json").exists():
-                    info.update(read(d / "transfer.json"))
-                if (d / "purged.json").exists():
-                    info["client_purged"] = read(d / "purged.json")
-                if (d / "received.json").exists():
-                    info["receipt"] = read(d / "received.json")
-                print(json.dumps(info))
-                if args.action == "wait":
-                    code = info["code"]
-                    return 1 if code is None else 128-code if code < 0 else code
-                return
-            time.sleep(1)
+        info = poll_job(host, jid, wait=args.action == "wait")
+        info.update(receipt, received=(d / "received.json").exists())
+        if (d / "transfer.json").exists():
+            info.update(read(d / "transfer.json"))
+        if (d / "purged.json").exists():
+            info["client_purged"] = read(d / "purged.json")
+        if (d / "received.json").exists():
+            info["receipt"] = read(d / "received.json")
+        print(json.dumps(info))
+        if args.action == "wait":
+            return job_exit_code(info)
+
+
+def poll_job(host, jid, *, wait):
+    while True:
+        with tempfile.TemporaryFile() as f:
+            call(host, "status", jid, stdout=f)
+            f.seek(0)
+            info = json.load(f)
+        if not wait or info["state"] in TERMINAL:
+            return info
+        time.sleep(1)
+
+
+def job_exit_code(info):
+    code = info["code"]
+    return 1 if code is None else 128-code if code < 0 else code
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=
+        "Use exec -- COMMAND for a full test or build in any Git worktree. Keep quick checks local. "
+        "Use run TASK for a repository-defined workflow. See outload exec --help for examples.")
     commands = parser.add_subparsers(dest="action", required=True)
     setup = commands.add_parser("setup", help="install the worker and set its shared capacity")
     setup.add_argument("host")
@@ -996,12 +1168,12 @@ def main():
     setup.add_argument("--min-free-gib", type=int, default=0)
     setup.add_argument("--max-load", type=int, default=0)
     setup.add_argument("--pause-on-memory-pressure", action=argparse.BooleanOptionalAction)
-    commands.add_parser("register").add_argument("host")
+    commands.add_parser("register", help="save the default worker").add_argument("host")
     setup.add_argument("--received-ttl", type=duration, default=DAY)
     setup.add_argument("--unreceived-ttl", type=duration, default=3 * DAY)
     setup.add_argument("--workspace-ttl", type=duration, default=14 * DAY)
     setup.add_argument("--cache-ttl", type=duration, default=0)
-    gc = commands.add_parser("gc")
+    gc = commands.add_parser("gc", help="collect expired jobs and caches")
     gc.add_argument("--host")
     gc.add_argument("--older-than", type=duration)
     gc.add_argument("--dry-run", action="store_true")
@@ -1011,26 +1183,49 @@ def main():
     scope = gc.add_mutually_exclusive_group()
     scope.add_argument("--worker-only", action="store_true")
     scope.add_argument("--client-only", action="store_true")
-    stats = commands.add_parser("stats")
+    stats = commands.add_parser("stats", help="show worker CPU measurements")
     stats.add_argument("task", nargs="?")
     stats.add_argument("--host")
+    execute = commands.add_parser("exec", help="run a command in any Git worktree",
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""Examples:
+  outload exec -- cargo test --workspace
+  outload exec --output reports --dest ./test-result -- make coverage
+  outload exec --dry-run -- make build
+
+Inputs include tracked and nonignored untracked files across the Git worktree.
+.env*, target, node_modules, .git and .outload are automatically omitted.
+The root config's project.exclude applies everywhere. Run in the caller's
+relative directory, with a shared cache and serial execution per worktree/lane.
+Use noninteractive commands with worker-installed tools. Keep local signing
+and Keychain operations on the client. Combined stdout + stderr is printed
+after completion. Job IDs, artifact paths and recovery advice go to stderr.
+Follow recovery advice; an exit code alone cannot establish non-submission.""")
+    execute.add_argument("--host", help="worker SSH alias (default: registered worker)")
+    execute.add_argument("--cpu", type=int, help="CPU reservation estimate (100 = one core; default 100)")
+    execute.add_argument("--lane", default="default", help="worker workspace name (default: default)")
+    execute.add_argument("--output", default=[], action="append", metavar="PATH", help="return a caller-relative path (repeatable)")
+    execute.add_argument("--dest", help="publish outputs to a new directory under an existing parent (default: temporary, 3d)")
+    execute.add_argument("--keep", action="store_true", help="keep worker results available after delivery")
+    execute.add_argument("--exclude", default=[], action="append", metavar="PATTERN", help="exclude a Git-root-relative pattern (repeatable)")
+    execute.add_argument("--dry-run", action="store_true", help="list selected inputs as JSON without connecting or creating state")
+    execute.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
     for name in ("run", "submit"):
-        sub = commands.add_parser(name)
-        sub.add_argument("task")
+        sub = commands.add_parser(name, help=f"{name} a repository-defined task")
+        sub.add_argument("task", help="task name from outload.toml or outload.json")
         sub.add_argument("--host")
         if name == "run":
             sub.add_argument("--dest")
             sub.add_argument("--keep", action="store_true")
     for name in ("resume", "status", "wait", "logs", "receive", "release", "cancel"):
-        sub = commands.add_parser(name)
-        sub.add_argument("job")
+        sub = commands.add_parser(name, help=f"{name} a previously submitted job")
+        sub.add_argument("job", help="original job ID")
         if name == "receive":
-            sub.add_argument("dest")
+            sub.add_argument("dest", nargs="?", help="new permanent directory (default: temporary, 3d)")
             sub.add_argument("--release", action="store_true")
     if sys.version_info < (3, 11):
         raise ValueError("outload requires Python 3.11 or newer")
     os.umask(0o077)
-    if sys.argv[1:2] not in (["--help"], ["-h"]):
+    if sys.argv[1:2] in (["_worker"], ["_schedule"], ["_run"], ["_trash"]):
         ROOT.mkdir(exist_ok=True, parents=True)
     if sys.argv[1:2] == ["_worker"]:
         return worker(*sys.argv[2:])
@@ -1049,6 +1244,16 @@ def main():
     if args.action == "gc" and (args.prune_workspaces or args.prune_cache):
         if args.older_than is None or args.client_only:
             parser.error("lane pruning requires --older-than and worker collection")
+    if args.action == "exec":
+        if args.command[:1] == ["--"]:
+            args.command = args.command[1:]
+        if not args.command or not args.command[0]:
+            execute.error("provide a command after --")
+        if args.dest and not args.output:
+            execute.error("--dest requires --output")
+        if args.dry_run:
+            return snapshot(args, None)
+    ROOT.mkdir(exist_ok=True, parents=True)
     return client(args)
 
 

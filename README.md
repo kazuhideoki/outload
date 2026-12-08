@@ -20,6 +20,48 @@ outload stats example
 
 Setup captures the worker account's login-shell PATH for task commands. It defaults to 100 CPU units per logical CPU. For example, `outload setup build-mac --cpu-budget 800` reserves at most eight cores' worth of estimated CPU for outload. Set `--host other-mac` on a single request to override the registered default. Saved jobs always use their original destination. Use `--host local` explicitly for local testing.
 
+## Run a command without a task file
+
+After setup and registration, prefix a noninteractive command with `outload exec --`.
+Keep a single test or quick lint local. Offload full suites, clean builds and jobs
+that compete with other worktrees. Prefer a repository's established workflow
+when it prepares private inputs, signs or publishes results.
+
+```sh
+outload exec -- cargo test --workspace
+outload exec --output reports --dest ./coverage-result -- make coverage
+outload exec --dry-run -- make test
+```
+
+Exec snapshots the Git worktree root and runs in the caller's relative directory.
+An empty lane must have the tools and inputs needed by the command. Each worktree
+shares a default lane and reserves 100 CPU units per job. Use `--lane` or `--cpu`
+to override. Argument boundaries are preserved, including a command's own `--`.
+The client prints the combined command log to stdout after completion and the
+job ID, outcome and artifact destination to stderr. A task exit code is returned
+after successful transport. Use the diagnostic, not the exit code, to decide how to recover.
+
+`--output` paths are relative to the invocation directory, and can be repeated.
+For example, from `frontend/`, `--output dist --dest ./result` publishes
+`frontend/result/dist` on the client. The destination must be new and its parent
+must exist. The default is a temporary delivery retained for three days. Use
+`--keep` to allow another receipt before worker expiry.
+
+Place shared input exclusions in `[project].exclude` at the Git root.
+Exec applies them from every subdirectory, then adds repeatable `--exclude`
+patterns. Named tasks combine the project and task exclusions in their own config.
+Promote private paths from existing task-specific exclusions before using exec.
+Patterns match the relative path or its ancestors, using case-sensitive fnmatch.
+Use `--dry-run` to list selected files, their total uncompressed size (including
+link target text), outputs and defaults without a worker or client state.
+
+Root-level commands can use an existing worker. Update the worker using
+`outload setup HOST` with its current policy options to enable subdirectory
+execution. If readiness fails before sending any bytes, exec reports
+`NOT submitted`. If acceptance is uncertain, use the printed job ID with
+`outload resume ID`. Once accepted, retry the interrupted wait, logs, receipt
+or release operation shown by the CLI.
+
 ## Add a task
 
 Create `outload.toml` in the directory where you run the CLI:
@@ -56,6 +98,7 @@ Outload stores files with the `.zip` extension (case-insensitive) without recomp
 
 | Command | Behavior |
 | --- | --- |
+| `exec [options] -- COMMAND [ARG ...]` | Run a noninteractive command from any Git worktree and receive its declared outputs. |
 | `register HOST` | Save the default destination on this client. |
 | `run TASK [--dest DIR]` | Submit, wait, print logs, and receive declared outputs. The default destination is the client job's temporary artifacts directory (3 days). Pass `--dest DIR` for a permanent destination and `--keep` to leave the worker archive available after delivery. |
 | `submit TASK` | Print the job ID after snapshotting and before sending. |
@@ -64,7 +107,7 @@ Outload stores files with the `.zip` extension (case-insensitive) without recomp
 | `logs ID` | Print the worker's combined stdout and stderr so far. |
 | `cancel ID` | Cancel a queued job or request termination of the running command's process group. Wait returns 130 for cancellation. |
 | `resume ID` | Check the original host and resend the saved input only if the job is absent. |
-| `receive ID NEW_DIR` | Download and verify the archive, then publish the directory. Retry with the same ID until release or expiry. Add `--release` to release after publication. |
+| `receive ID [NEW_DIR]` | Download and verify the archive, then publish the directory. Retry with the same ID until release or expiry. Add `--release` to release after publication. |
 | `release ID` | Release the finished job's worker archive. Retrying the same release succeeds. |
 | `gc [--host HOST]` | Collect eligible client and worker payloads. Use `--dry-run` to preview logical bytes. |
 
@@ -74,7 +117,7 @@ The client removes its input ZIP after confirmed acceptance (including a matchin
 
 Set worker result lifetimes with `outload setup HOST --received-ttl 24h --unreceived-ttl 3d` (defaults shown). The clocks start at the first confirmed receipt and job completion respectively. Zero disables the corresponding expiry. Explicit release stays immediate. Old worker records without output metadata are skipped by automatic sweeps. Explicit `gc` evaluates them using the unreceived expiry, and explicit `release` frees them immediately. Drain the old worker and finish existing transfers before upgrading.
 
-On the client, abandoned input ZIPs expire after 3 days. Only directories published by a new `run` using the implicit destination expire 3 days after publication. Explicit destinations, older deliveries, logs, receipts and CPU history are retained. A repository that stages its own copies owns their cleanup.
+On the client, abandoned input ZIPs expire after 3 days. Directories published by `run`, `exec`, or `receive` using the implicit destination expire 3 days after publication. Explicit destinations, older deliveries, logs, receipts and CPU history are retained. A repository that stages its own copies owns their cleanup.
 
 Both ends sweep on use, at most once every five minutes, and the worker also sweeps while scheduling jobs. Idle hosts catch up on subsequent use. Explicit `gc` runs immediately. Select `--client-only` for offline cleanup or `--worker-only` to collect on the selected worker. `--older-than 24h` overrides the age for eligible payloads. Shortening the grace for unreceived results or unsent inputs also requires `--include-unreceived`. For example, `outload gc --worker-only --older-than 0 --include-unreceived --dry-run` previews removal of all unlocked terminal archives. Nonzero durations require a unit (s, m, h or d). Byte counts reflect file lengths for successfully processed jobs. A sweep reports individual job errors, continues with other jobs and returns a nonzero exit status for partial failure. Completed inputs and released results have no grace period. GC skips busy jobs and transfers.
 
@@ -90,4 +133,4 @@ Existing `outload.json` tasks and receipts are supported. TOML takes precedence.
 
 ## Verification
 
-Run `python3 tests/archive.py` for input and result compression coverage. Run `python3 tests/gc.py` for local retention and fault-injection coverage. Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).
+Run `python3 tests/exec.py` for ad-hoc execution and simulated SSH recovery. Run `python3 tests/archive.py` for input and result compression coverage. Run `python3 tests/gc.py` for local retention and fault-injection coverage. Run `python3 tests/policy.py` and `python3 tests/acceptance.py`. Both accept `--host HOST` to exercise two Macs and reconfigure that test worker. Restore your desired policy with `outload setup HOST` afterwards. See [design notes (日本語)](docs/design.md).
