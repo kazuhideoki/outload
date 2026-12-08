@@ -98,6 +98,7 @@ Outload stores files with the `.zip` extension (case-insensitive) without recomp
 
 | Command | Behavior |
 | --- | --- |
+| `exec [options] -- COMMAND [ARG ...]` | Run a noninteractive command from any Git worktree and receive its declared outputs. |
 | `register HOST` | Save the default destination on this client. |
 | `run TASK [--dest DIR]` | Submit, wait, print logs, and receive declared outputs. The default destination is the client job's temporary artifacts directory (3 days). Pass `--dest DIR` for a permanent destination and `--keep` to leave the worker archive available after delivery. |
 | `submit TASK` | Print the job ID after snapshotting and before sending. |

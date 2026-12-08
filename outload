@@ -1098,7 +1098,8 @@ def client_job(args, jid, d):
                 retry = step if step.startswith("receive ") else f"{step} {jid}"
                 if step == "logs" and receipt["has_outputs"] and collect_outputs:
                     retry += f", then outload receive {jid} {shlex.quote(destination)}"
-                raise ValueError(f"job accepted; retry with outload {retry} ({error})") from error
+                detail = str(error) or "interrupted"
+                raise ValueError(f"job accepted; retry with outload {retry} ({detail})") from error
     elif args.action == "release":
         call(host, "release", jid)
     elif args.action == "cancel":
