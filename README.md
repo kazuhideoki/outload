@@ -107,7 +107,7 @@ Outload stores files with the `.zip` extension (case-insensitive) without recomp
 | `logs ID` | Print the worker's combined stdout and stderr so far. |
 | `cancel ID` | Cancel a queued job or request termination of the running command's process group. Wait returns 130 for cancellation. |
 | `resume ID` | Check the original host and resend the saved input only if the job is absent. |
-| `receive ID NEW_DIR` | Download and verify the archive, then publish the directory. Retry with the same ID until release or expiry. Add `--release` to release after publication. |
+| `receive ID [NEW_DIR]` | Download and verify the archive, then publish the directory. Retry with the same ID until release or expiry. Add `--release` to release after publication. |
 | `release ID` | Release the finished job's worker archive. Retrying the same release succeeds. |
 | `gc [--host HOST]` | Collect eligible client and worker payloads. Use `--dry-run` to preview logical bytes. |
 
@@ -117,7 +117,7 @@ The client removes its input ZIP after confirmed acceptance (including a matchin
 
 Set worker result lifetimes with `outload setup HOST --received-ttl 24h --unreceived-ttl 3d` (defaults shown). The clocks start at the first confirmed receipt and job completion respectively. Zero disables the corresponding expiry. Explicit release stays immediate. Old worker records without output metadata are skipped by automatic sweeps. Explicit `gc` evaluates them using the unreceived expiry, and explicit `release` frees them immediately. Drain the old worker and finish existing transfers before upgrading.
 
-On the client, abandoned input ZIPs expire after 3 days. Only directories published by a new `run` using the implicit destination expire 3 days after publication. Explicit destinations, older deliveries, logs, receipts and CPU history are retained. A repository that stages its own copies owns their cleanup.
+On the client, abandoned input ZIPs expire after 3 days. Directories published by `run`, `exec`, or `receive` using the implicit destination expire 3 days after publication. Explicit destinations, older deliveries, logs, receipts and CPU history are retained. A repository that stages its own copies owns their cleanup.
 
 Both ends sweep on use, at most once every five minutes, and the worker also sweeps while scheduling jobs. Idle hosts catch up on subsequent use. Explicit `gc` runs immediately. Select `--client-only` for offline cleanup or `--worker-only` to collect on the selected worker. `--older-than 24h` overrides the age for eligible payloads. Shortening the grace for unreceived results or unsent inputs also requires `--include-unreceived`. For example, `outload gc --worker-only --older-than 0 --include-unreceived --dry-run` previews removal of all unlocked terminal archives. Nonzero durations require a unit (s, m, h or d). Byte counts reflect file lengths for successfully processed jobs. A sweep reports individual job errors, continues with other jobs and returns a nonzero exit status for partial failure. Completed inputs and released results have no grace period. GC skips busy jobs and transfers.
 

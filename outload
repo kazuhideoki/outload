@@ -624,7 +624,7 @@ def worker(action, arg):
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
-    if action not in {"gc", "gc-prune", "ack", "release"}:
+    if action not in {"gc", "gc-prune", "ack", "release", "submit-exec"}:
         periodic("worker", lambda: worker_gc(con, {}, automatic=True))
     if action == "stats":
         where = "WHERE project=? AND task=?" if arg else ""
@@ -753,7 +753,8 @@ def send_exec(host, jid, directory, receipt):
             reader = threading.Thread(target=diagnostics)
             reader.start()
             try:
-                done.wait(10)
+                # Allow SSH startup and the worker database's 30-second lock timeout.
+                done.wait(45)
                 if not ready.is_set():
                     raise ValueError(f"worker did not signal readiness; check connection and outload setup {host}")
                 save(phase, {"state": "sending"})
@@ -989,11 +990,12 @@ def client(args):
             if new:
                 try:
                     snapshot(args, d)
-                except Exception as error:
+                except (Exception, KeyboardInterrupt) as error:
                     if not (d / "receipt.json").exists():
                         shutil.rmtree(d)
                     if args.action == "exec":
-                        raise ValueError(f"NOT submitted; {error}") from error
+                        detail = str(error) or "interrupted"
+                        raise ValueError(f"NOT submitted; {detail}") from error
                     raise
             return client_job(args, jid, d)
     return client_job(args, jid, d)
@@ -1065,6 +1067,7 @@ def client_job(args, jid, d):
         if args.action in {"run", "exec"}:
             adhoc = args.action == "exec"
             destination = args.dest or str(d / "artifacts")
+            collect_outputs = receipt["has_outputs"]
             step = "wait"
             try:
                 if adhoc:
@@ -1077,7 +1080,7 @@ def client_job(args, jid, d):
                 step = "logs"
                 call(host, "logs", jid)
                 if receipt["has_outputs"] and collect_outputs:
-                    step = f"receive {jid} {shlex.quote(destination)}"
+                    step = "receive"
                     try:
                         receive_files(host, jid, d, destination, temporary=args.dest is None)
                     except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
@@ -1095,11 +1098,21 @@ def client_job(args, jid, d):
             except (OSError, ValueError, KeyboardInterrupt, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
                 if not adhoc:
                     raise
-                retry = step if step.startswith("receive ") else f"{step} {jid}"
-                if step == "logs" and receipt["has_outputs"] and collect_outputs:
-                    retry += f", then outload receive {jid} {shlex.quote(destination)}"
+                commands = [f"outload {step} {jid}"]
+                if step == "wait":
+                    commands.append(f"outload logs {jid}")
+                if step in {"wait", "logs", "receive"} and receipt["has_outputs"] and collect_outputs:
+                    receive = ["outload", "receive", jid]
+                    if args.dest:
+                        receive.append(str(Path(args.dest).absolute()))
+                    if not args.keep:
+                        receive.append("--release")
+                    if step == "receive":
+                        commands.clear()
+                    commands.append(shlex.join(receive))
+                retry = ", then ".join(commands)
                 detail = str(error) or "interrupted"
-                raise ValueError(f"job accepted; retry with outload {retry} ({detail})") from error
+                raise ValueError(f"job accepted; retry with {retry} ({detail})") from error
     elif args.action == "release":
         call(host, "release", jid)
     elif args.action == "cancel":
@@ -1107,7 +1120,10 @@ def client_job(args, jid, d):
     elif args.action == "logs":
         call(host, "logs", jid)
     elif args.action == "receive":
-        receive_files(host, jid, d, args.dest)
+        destination = args.dest or str(d / "artifacts")
+        receive_files(host, jid, d, destination, temporary=args.dest is None)
+        if args.dest is None:
+            print(f"Artifacts: {destination} (temporary, kept for 3d)", file=sys.stderr)
         confirm_delivery(host, jid, args.release, required=args.release)
     else:
         info = poll_job(host, jid, wait=args.action == "wait")
@@ -1204,7 +1220,7 @@ Follow recovery advice; an exit code alone cannot establish non-submission.""")
         sub = commands.add_parser(name, help=f"{name} a previously submitted job")
         sub.add_argument("job", help="original job ID")
         if name == "receive":
-            sub.add_argument("dest")
+            sub.add_argument("dest", nargs="?", help="new permanent directory (default: temporary, 3d)")
             sub.add_argument("--release", action="store_true")
     if sys.version_info < (3, 11):
         raise ValueError("outload requires Python 3.11 or newer")

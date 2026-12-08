@@ -103,7 +103,7 @@ cd "$TEST_REMOTE" || exit 1
 export OUTLOAD_HOME="$TEST_REMOTE/.outload"
 case "$TEST_FAULT:$remote_command" in
     offline:*|old:*submit-exec*) exit 255 ;;
-    ack:*submit-exec*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
+    ack:*_worker\ submit*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
     wait:*_worker\ status*|logs:*_worker\ logs*|release:*_worker\ release*) exit 255 ;;
     receive:*_worker\ result*) printf 'partial'; exit 255 ;;
 esac
@@ -111,6 +111,11 @@ exec /bin/sh -c "$remote_command"
 """)
     ssh.chmod(0o700)
     settings = dict(PATH=str(fake) + os.pathsep + os.environ["PATH"], TEST_REMOTE=str(remote))
+    unconfigured = run("exec", "--host", "fake", "--", "true", cwd=sub.parent, extra=settings, code=1)
+    assert "MAY already be running" in unconfigured.stderr and "run setup" in unconfigured.stderr
+    offline = run("exec", "--host", "fake", "--", "true", cwd=sub.parent,
+                  extra=settings | {"TEST_FAULT": "offline"}, code=1)
+    assert "NOT submitted" in offline.stderr
     # Local setup in the isolated worker state avoids installing over a real remote.
     run("setup", "local", "--no-pause-on-memory-pressure", extra={"OUTLOAD_HOME": str(remote / ".outload")})
     options = ("exec", "--host", "fake", "--output", "result", "--keep")
@@ -146,6 +151,29 @@ exec /bin/sh -c "$remote_command"
                 run("receive", jid, dest, extra=settings)
                 assert (sub / dest / "result").read_text() == "done\n"
         assert json.loads(run("status", jid, extra=settings).stdout)["started"] == before["started"]
+    root_ack = run("exec", "--host", "fake", "--", "true", cwd=sub.parent,
+                   extra=settings | {"TEST_FAULT": "ack"}, code=1)
+    root_job = job(root_ack)
+    assert f"outload resume {root_job}" in root_ack.stderr
+    run("resume", root_job, extra=settings)
+    run("wait", root_job, extra=settings)
+    partial = run(*options[:-1], *command, extra=settings | {"TEST_FAULT": "receive"}, code=1)
+    temp_job = job(partial)
+    assert f"outload receive {temp_job} --release" in partial.stderr
+    run("receive", temp_job, "--release", extra=settings)
+    delivery = root / "state/client" / temp_job
+    assert (delivery / "artifacts/result").read_text() == "done\n"
+    assert (delivery / "temporary-artifacts.json").is_file()
+    assert json.loads(run("status", temp_job, extra=settings).stdout)["released"]
+    # Interrupt the client while it is still resolving Git inputs.
+    git = fake / "git"
+    git.write_text("#!/bin/sh\nkill -INT \"$PPID\"\n")
+    git.chmod(0o700)
+    before = set((root / "state/client").iterdir())
+    interrupted = run("exec", "--", "true", extra=settings, code=1)
+    assert "NOT submitted; interrupted" in interrupted.stderr
+    assert set((root / "state/client").iterdir()) == before
+    git.unlink()
     run("exec", "--host", "fake", "--", "test", "-f", "lockfile", cwd=sub.parent, extra=settings)
 
 
