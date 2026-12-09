@@ -642,14 +642,14 @@ def worker(action, arg):
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
-    if action not in {"gc", "gc-prune", "ack", "release", "submit-exec"}:
-        periodic("worker", lambda: worker_gc(con, {}, automatic=True))
     if action == "probe":
         row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
         if not row:
             raise ValueError("worker is not configured")
         print(json.dumps(dict(ssh_connection=os.getenv("SSH_CONNECTION"), cpu_budget=json.loads(row[0])["capacity"])))
         return
+    if action not in {"gc", "gc-prune", "ack", "release", "submit-exec"}:
+        periodic("worker", lambda: worker_gc(con, {}, automatic=True))
     if action in {"stats", "stats-filter"}:
         query = json.loads(arg) if arg else {}
         if isinstance(query, list):  # Original project/task request.
@@ -660,10 +660,10 @@ def worker(action, arg):
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
         successful = "WHERE " + " AND ".join([*clauses, "state='succeeded'"])
         rows = con.execute(f"""SELECT project,task,command_key,command_label,COUNT(cpu_seconds) AS samples,
-            ROUND(AVG(100.0*cpu_seconds/elapsed),1) AS mean_cpu,
+            AVG(elapsed) AS mean_elapsed, ROUND(AVG(100.0*cpu_seconds/elapsed),1) AS mean_cpu,
             ROUND(MAX(100.0*cpu_seconds/elapsed),1) AS max_cpu
             FROM measurements JOIN jobs USING(id) {successful}
-            GROUP BY project,task,command_key ORDER BY project,task,command_key""", params)
+            GROUP BY project,task,command_key,command_label ORDER BY project,task,command_key,command_label""", params)
         history = con.execute(f"""SELECT m.id,project,task,mode,cwd,command_key,command_label,cpu_source,
             requested AS requested_cpu,CASE WHEN started IS NOT NULL THEN slots END AS reserved_cpu,
             state,finished,COALESCE(started,finished)-submitted AS queue_seconds,
@@ -976,18 +976,36 @@ def snapshot(args, d):
         print(d.name, flush=True)
 
 
+def probe_interface(connection):
+    if sys.platform != "darwin" or not connection:
+        return None
+    try:
+        source, _, peer, _ = connection.split()
+        source = ipaddress.ip_address(source.split("%", 1)[0])
+        peer = ipaddress.ip_address(peer.split("%", 1)[0])
+    except ValueError:
+        return None
+    destination = str(peer)
+    if peer.version == 6 and peer.is_link_local:
+        # SSH reports scope identifiers from the worker's network namespace.
+        config = subprocess.run(["/sbin/ifconfig", "-a"], text=True, capture_output=True)
+        scopes = set()
+        for address, scope in re.findall(r"^\s*inet6\s+([a-fA-F0-9:]+)%([^\s]+)", config.stdout, re.M):
+            if ipaddress.IPv6Address(address) == source:
+                scopes.add(scope)
+        if config.returncode or len(scopes) != 1:
+            return None
+        destination += "%" + scopes.pop()
+    route = subprocess.run(["/sbin/route", "-n", "get", "-inet6" if peer.version == 6 else "-inet",
+                            destination], text=True, capture_output=True)
+    match = re.search(r"^\s*interface:\s*(\S+)", route.stdout, re.M)
+    return match[1] if route.returncode == 0 and match else None
+
+
 def show_probe(host):
     info = json.loads(call(host, "probe", "", stdout=subprocess.PIPE).stdout)
     connection = info.get("ssh_connection") if host != "local" else None
-    interface = None
-    if connection and sys.platform == "darwin":
-        address = ipaddress.ip_address(connection.split()[2])
-        route = subprocess.run(["/sbin/route", "-n", "get", "-inet6" if address.version == 6 else "-inet",
-                                str(address)], text=True, capture_output=True)
-        match = re.search(r"^\s*interface:\s*(\S+)", route.stdout, re.M)
-        if match:
-            interface = match[1]
-    print(json.dumps(info | dict(host=host, ssh_connection=connection, interface=interface)))
+    print(json.dumps(info | dict(host=host, ssh_connection=connection, interface=probe_interface(connection))))
 
 
 def show_stats(args):
@@ -995,7 +1013,14 @@ def show_stats(args):
     if args.project or args.task:
         base = Path.cwd().resolve()
         root, common = repository_context(base)
-        config_base = base if any((base / f).is_file() for f in ("outload.toml", "outload.json")) else root
+        config_base = root
+        if args.task:
+            for directory in (base, *base.parents):
+                if any((directory / f).is_file() for f in ("outload.toml", "outload.json")):
+                    config_base = directory
+                    break
+                if directory == root:
+                    break
         query["project"] = project_name(project_config(config_base, optional=True), config_base, root, common)
     if args.task:
         query["task"] = args.task
@@ -1046,7 +1071,8 @@ def client(args):
             result.update(client_gc(options))
         print(json.dumps(result | {"dry_run": args.dry_run}))
         return int(bool(result.get("client_errors") or result.get("worker_errors")))
-    periodic("client", lambda: client_gc({}))
+    if args.action != "probe":
+        periodic("client", lambda: client_gc({}))
     if args.action == "register":
         save(default, args.host)
         return

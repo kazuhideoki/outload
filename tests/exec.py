@@ -111,6 +111,12 @@ def main():
         preview = json.loads(run("exec", "--dry-run", "--exclude", "lockfile", "--", "true", cwd=nested).stdout)
         assert "private" not in preview["files"] and "lockfile" not in preview["files"]
         run("exec", "--", "test", "!", "-e", "../../private", cwd=nested)
+        (sub / "outload.toml").write_text('[project]\nname="nested-project"\n'
+                                         '[tasks.simple]\ncommand=["true"]\n')
+        run("run", "simple", cwd=sub)
+        summary = json.loads(run("stats", "simple", cwd=nested).stdout)["summary"]
+        assert len(summary) == 1 and summary[0]["project"] == "nested-project"
+        assert summary[0]["mean_elapsed"] > 0
         if host == "local":
             transport(root, sub, run, job)
     print("PASS: ad-hoc jobs, preview, execution directory, lanes, outputs and recovery")

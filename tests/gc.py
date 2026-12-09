@@ -283,6 +283,19 @@ inputs = []
         legacy_env = {"OUTLOAD_HOME": str(legacy)}
         cmd("setup", "local", "--no-pause-on-memory-pressure", extra=legacy_env)
         cmd("stats", "--host", "local", extra=legacy_env)
+        # Labels from older submitters may differ even when the exact key is unknown.
+        with sqlite3.connect(legacy / "queue.db") as con:
+            for n, label in enumerate((None, "make first", "make second")):
+                legacy_id = f"{n:032x}"
+                con.execute("INSERT INTO jobs(id,state) VALUES(?, 'succeeded')", (legacy_id,))
+                con.execute("""INSERT INTO measurements(id,project,task,command_label,elapsed,cpu_seconds)
+                               VALUES(?, 'legacy', 'build', ?, 1, 1)""", (legacy_id, label))
+        summary = json.loads(cmd("stats", "--host", "local", extra=legacy_env).stdout)["summary"]
+        assert [row["command_label"] for row in summary] == [None, "make first", "make second"]
+        for side in ("client", "worker"):
+            (legacy / f"{side}-gc.lock").write_text("0")
+        cmd("probe", "--host", "local", extra=legacy_env)
+        assert all((legacy / f"{side}-gc.lock").read_text() == "0" for side in ("client", "worker"))
         assert old_result.exists()
         cmd("gc", "--host", "local", "--worker-only", extra=legacy_env)
         assert not old_result.exists()
