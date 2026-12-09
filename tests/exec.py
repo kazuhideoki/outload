@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 
 CLI = Path(__file__).resolve().parents[1] / "outload"
 
@@ -134,8 +135,47 @@ def main():
         assert len(summary) == 1 and summary[0]["project"] == "nested-project"
         assert summary[0]["mean_elapsed"] > 0
         if host == "local":
+            shared_budget(root, state, first, second, run)
             transport(root, sub, run, job)
     print("PASS: ad-hoc jobs, preview, execution directory, lanes, outputs and recovery")
+
+
+def shared_budget(root, state, first, second, run):
+    # The local worker can see this gate outside both repositories.
+    gate = root / "release-budget-job"
+    gate.touch()
+    for repo in (first, second):
+        (repo / "budget.py").write_text(
+            "import sys, time\nfrom pathlib import Path\n"
+            "for _ in range(600):\n"
+            "    if Path(sys.argv[1]).exists(): break\n"
+            "    time.sleep(0.05)\n"
+            "else: raise TimeoutError('budget test gate')\n")
+        with (repo / "outload.toml").open("a") as config:
+            config.write('\n[tasks.budget]\ncommand=' + json.dumps(["python3", "budget.py", str(gate)]) + '\n')
+    warm = run("submit", "budget", cwd=first).stdout.strip()
+    run("wait", warm)
+    with sqlite3.connect(state / "queue.db") as con:
+        con.execute("UPDATE measurements SET cpu_seconds=2.5*elapsed WHERE id=?", (warm,))
+    gate.unlink()
+    try:
+        heavy = run("submit", "budget", cwd=first).stdout.strip()
+        deadline = time.monotonic() + 10
+        heavy_status = json.loads(run("status", heavy).stdout)
+        while heavy_status["state"] == "queued" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            heavy_status = json.loads(run("status", heavy).stdout)
+        other = run("submit", "budget", cwd=second).stdout.strip()
+        waiting = json.loads(run("status", other).stdout)
+        assert (heavy_status["state"], heavy_status["cpu_source"], heavy_status["reserved_cpu"]) == ("running", "auto", 250)
+        assert waiting["lane"] != heavy_status["lane"]
+        assert (waiting["state"], waiting["cpu_source"], waiting["requested_cpu"]) == ("queued", "default", 100)
+        assert waiting["reserved_cpu"] is None
+    finally:
+        gate.touch()
+    done = json.loads(run("wait", heavy).stdout)
+    admitted = json.loads(run("wait", other).stdout)
+    assert admitted["started"] >= done["finished"] and admitted["reserved_cpu"] == 100
 
 
 def transport(root, sub, run, job):
