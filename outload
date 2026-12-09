@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import fnmatch
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -200,6 +201,13 @@ def db():
             con.execute("PRAGMA user_version=2")
         con.execute("CREATE INDEX IF NOT EXISTS jobs_lane ON jobs(lane)")
         con.execute("CREATE TABLE IF NOT EXISTS measurements (id TEXT PRIMARY KEY, project TEXT, task TEXT, requested INTEGER, cpu_seconds REAL, elapsed REAL)")
+        if con.execute("PRAGMA user_version").fetchone()[0] == 2:
+            for column in ("mode", "cwd", "command_key", "command_label", "cpu_source"):
+                con.execute(f"ALTER TABLE measurements ADD COLUMN {column} TEXT")
+            con.execute("ALTER TABLE jobs ADD COLUMN input_bytes INTEGER")
+            con.execute("ALTER TABLE jobs ADD COLUMN result_bytes INTEGER")
+            con.execute("CREATE INDEX measurements_command ON measurements(command_key)")
+            con.execute("PRAGMA user_version=3")
     return con
 
 
@@ -505,6 +513,7 @@ def run_job(jid, lockfd):
         if state(con, jid)["state"] != "running":
             return
     code = 1
+    result_bytes = None
     try:
         cache = ROOT / "cache" / state(con, jid)["lane"]
         cache.mkdir(parents=True, exist_ok=True)
@@ -547,6 +556,7 @@ def run_job(jid, lockfd):
         with zipfile.ZipFile(directory / "result.tmp", "w", zipfile.ZIP_DEFLATED) as z:
             pack(z, workdir, spec["outputs"], missing_ok=code != 0)
         os.replace(directory / "result.tmp", directory / "result.zip")
+        result_bytes = (directory / "result.zip").stat().st_size if spec["outputs"] else 0
     except Exception as exc:
         print(f"outload: {exc}", flush=True)
         code = code or 1
@@ -554,8 +564,8 @@ def run_job(jid, lockfd):
         con.execute("BEGIN IMMEDIATE")
         cancelled = (directory / "cancel").exists()
         result = "cancelled" if cancelled else "failed" if code else "succeeded"
-        con.execute("UPDATE jobs SET state=?,finished=?,code=? WHERE id=?",
-                    (result, time.time(), 130 if cancelled else code, jid))
+        con.execute("UPDATE jobs SET state=?,finished=?,code=?,result_bytes=? WHERE id=?",
+                    (result, time.time(), 130 if cancelled else code, result_bytes, jid))
 
     os.close(lockfd)
     collect_job(con, jid, {}, {})
@@ -598,10 +608,18 @@ def accept(con, jid):
             target.unlink(missing_ok=True)  # Recover a pre-commit upload after a crash.
             os.link(path, target)
             cpu = spec["cpu"] if "cpu" in spec else 100 * positive(spec.get("slots", 1))
-            con.execute("INSERT INTO measurements(id,project,task,requested) VALUES(?,?,?,?)",
-                        (jid, spec.get("project", "legacy"), spec.get("task", "legacy"), cpu))
-            con.execute("INSERT INTO jobs(id,digest,lane,slots,state,submitted,has_outputs) VALUES(?,?,?,?,'queued',?,?)",
-                        (jid, checksum, spec["lane"], positive(cpu), time.time(), bool(spec.get("outputs"))))
+            explicit = spec.get("cpu_explicit")
+            source = None if explicit is None else ("explicit" if explicit else "default")
+            con.execute("""INSERT INTO measurements
+                (id,project,task,requested,mode,cwd,command_key,command_label,cpu_source)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (jid, spec.get("project", "legacy"), spec.get("task", "legacy"), cpu,
+                 spec.get("mode", "task"), spec.get("cwd", "."), spec.get("command_key"),
+                 command_label(spec["command"]), source))
+            con.execute("""INSERT INTO jobs(id,digest,lane,slots,state,submitted,has_outputs,input_bytes)
+                        VALUES(?,?,?,?,'queued',?,?,?)""",
+                        (jid, checksum, spec["lane"], positive(cpu), time.time(), bool(spec.get("outputs")),
+                         path.stat().st_size))
 
 
 def worker(action, arg):
@@ -624,19 +642,35 @@ def worker(action, arg):
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
+    if action == "probe":
+        row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
+        if not row:
+            raise ValueError("worker is not configured")
+        print(json.dumps(dict(ssh_connection=os.getenv("SSH_CONNECTION"), cpu_budget=json.loads(row[0])["capacity"])))
+        return
     if action not in {"gc", "gc-prune", "ack", "release", "submit-exec"}:
         periodic("worker", lambda: worker_gc(con, {}, automatic=True))
-    if action == "stats":
-        where = "WHERE project=? AND task=?" if arg else ""
-        params = json.loads(arg) if arg else ()
-        successful = where + (" AND " if where else " WHERE ") + "state='succeeded'"
-        rows = con.execute(f"""SELECT project,task,COUNT(cpu_seconds) AS samples,
-            ROUND(AVG(100.0*cpu_seconds/elapsed),1) AS mean_cpu,
+    if action in {"stats", "stats-filter"}:
+        query = json.loads(arg) if arg else {}
+        if isinstance(query, list):  # Original project/task request.
+            query = dict(zip(("project", "task"), query))
+        filters = [key for key in ("project", "task") if query.get(key) is not None]
+        clauses = [key + "=?" for key in filters]
+        params = [query[key] for key in filters]
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        successful = "WHERE " + " AND ".join([*clauses, "state='succeeded'"])
+        rows = con.execute(f"""SELECT project,task,command_key,command_label,COUNT(cpu_seconds) AS samples,
+            AVG(elapsed) AS mean_elapsed, ROUND(AVG(100.0*cpu_seconds/elapsed),1) AS mean_cpu,
             ROUND(MAX(100.0*cpu_seconds/elapsed),1) AS max_cpu
-            FROM measurements JOIN jobs USING(id) {successful} GROUP BY project,task""", params)
-        history = con.execute(f"""SELECT m.id,project,task,requested AS requested_cpu,state,finished,
+            FROM measurements JOIN jobs USING(id) {successful}
+            GROUP BY project,task,command_key,command_label ORDER BY project,task,command_key,command_label""", params)
+        history = con.execute(f"""SELECT m.id,project,task,mode,cwd,command_key,command_label,cpu_source,
+            requested AS requested_cpu,CASE WHEN started IS NOT NULL THEN slots END AS reserved_cpu,
+            state,finished,COALESCE(started,finished)-submitted AS queue_seconds,
+            finished-started AS worker_seconds,input_bytes,result_bytes,
             cpu_seconds,elapsed,ROUND(100.0*cpu_seconds/elapsed,1) AS measured_cpu
-            FROM measurements m JOIN jobs j ON j.id=m.id {where} ORDER BY submitted DESC LIMIT 100""", params)
+            FROM measurements m JOIN jobs j ON j.id=m.id {where} ORDER BY submitted DESC,j.id LIMIT ?""",
+            [*params, positive(query.get("limit", 100))])
         print(json.dumps(dict(summary=list(map(dict, rows)), recent=list(map(dict, history)))))
         return
     if action in {"gc", "gc-prune"}:
@@ -668,6 +702,8 @@ def worker(action, arg):
         return
     info = state(con, arg)
     if action in {"submit", "status"}:
+        if action == "submit":
+            info["ssh_connection"] = os.getenv("SSH_CONNECTION")
         info["cpu"] = info["slots"]
         info["slots"] = (info["cpu"] + 99) // 100
         print(json.dumps(info))
@@ -724,7 +760,12 @@ def worker_command(host, action, arg, *, legacy_ready=False):
 
 
 def call(host, action, arg, **kw):
-    subprocess.run(worker_command(host, action, arg), check=True, **kw)
+    return subprocess.run(worker_command(host, action, arg), check=True, **kw)
+
+
+def connection_from_reply(host, reply):
+    if host != "local" and reply.strip():
+        return json.loads(reply).get("ssh_connection")
 
 
 def send_exec(host, jid, directory, receipt):
@@ -736,7 +777,7 @@ def send_exec(host, jid, directory, receipt):
     phase = directory / "send-state.json"
     try:
         command = worker_command(host, "submit" if legacy else "submit-exec", jid, legacy_ready=legacy)
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as proc:
             def diagnostics():
                 try:
@@ -757,10 +798,12 @@ def send_exec(host, jid, directory, receipt):
                 done.wait(45)
                 if not ready.is_set():
                     raise ValueError(f"worker did not signal readiness; check connection and outload setup {host}")
+                ready_seconds = time.monotonic() - started
                 save(phase, {"state": "sending"})
                 with (directory / "input.zip").open("rb") as src:
                     shutil.copyfileobj(src, proc.stdin)
                 proc.stdin.close()
+                reply = proc.stdout.read()
                 if proc.wait():
                     raise ValueError("worker did not confirm submission")
             finally:
@@ -768,7 +811,8 @@ def send_exec(host, jid, directory, receipt):
                     proc.kill()
                 proc.wait()
                 reader.join()
-        save(directory / "transfer.json", {"upload_seconds": time.monotonic() - started})
+        save(directory / "transfer.json", dict(upload_seconds=time.monotonic() - started, ready_seconds=ready_seconds,
+                                              ssh_connection=connection_from_reply(host, reply)))
     except (OSError, ValueError, KeyboardInterrupt) as error:
         if phase.exists():
             raise ValueError(f"MAY already be running; use outload resume {jid}") from error
@@ -839,26 +883,41 @@ def check_destination(dest):
         raise ValueError("choose a new destination directory under an existing parent")
 
 
+def command_label(command):
+    label = Path(command[0]).name
+    if len(command) > 1 and re.fullmatch(r"(?![-/])[A-Za-z0-9_./-]{1,80}", command[1]):
+        label += " " + command[1]
+    return label[:200]
+
+
+def repository_context(base, *, require_git=False):
+    git = subprocess.run(["git", "rev-parse", "--show-toplevel", "--git-common-dir"],
+                         cwd=base, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if git.returncode:
+        if require_git:
+            raise ValueError("exec requires a Git worktree")
+        return base, base
+    root, common = git.stdout.rstrip("\n").split("\n", 1)
+    return Path(root).resolve(), (base / common).resolve()
+
+
+def project_name(config, base, root, common):
+    default = common.parent.name if base == root and common.name == ".git" else base.name
+    return config.get("project", {}).get("name", default)
+
+
 def snapshot(args, d):
     start = time.monotonic()
     base = Path.cwd().resolve()
     adhoc = args.action == "exec"
-    metadata = {}
+    root, common = repository_context(base, require_git=adhoc)
+    cwd = base.relative_to(root).as_posix()
     if adhoc:
-        root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).rstrip("\n")
-        cwd = base.relative_to(Path(root).resolve()).as_posix()
-        base = Path(root).resolve()
+        base = root
         config = project_config(base, optional=True)
         command = args.command
         lane = args.lane
-        label = Path(command[0]).name
-        if len(command) > 1 and command[1] in {"test", "build", "check", "lint", "run"}:
-            label += " " + command[1]
-        task_name = f"exec[{cwd}]: {label}"[:200]
-        common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=base, text=True).rstrip("\n")
-        key = json.dumps([os.uname().nodename, str((base / common).resolve()), cwd, command])
-        metadata = dict(mode="exec", cwd=cwd, command_key=hashlib.sha256(key.encode()).hexdigest(),
-                        cpu_explicit=args.cpu is not None, lane_name=lane)
+        task_name = f"exec[{cwd}]: {command_label(command)}"[:200]
         spec = dict(outputs=args.output, exclude=args.exclude)
         if args.cpu is not None:
             spec["cpu"] = args.cpu
@@ -880,9 +939,14 @@ def snapshot(args, d):
         raise ValueError("expected nonempty lane")
     identity = json.dumps([os.uname().nodename, str(base), lane])
     project = config.get("project", {})
+    key = json.dumps([os.uname().nodename, str(common), cwd, command])
+    explicit = "cpu" in spec or "slots" in spec
+    metadata = dict(mode="exec" if adhoc else "task", cwd=cwd if adhoc else ".",
+                    command_key=hashlib.sha256(key.encode()).hexdigest(), command_label=command_label(command),
+                    cpu_explicit=explicit, lane_name=lane)
     task = dict(command=command, outputs=outputs,
                 cpu=positive(spec["cpu"]) if "cpu" in spec else 100 * positive(spec.get("slots", 1)),
-                project=project.get("name", base.name), task=task_name,
+                project=project_name(config, base, root, common), task=task_name,
                 lane=hashlib.sha256(identity.encode()).hexdigest(), **metadata)
     git_inputs = "inputs" not in spec
     inputs = spec.get("inputs")
@@ -901,8 +965,8 @@ def snapshot(args, d):
     with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("task.json", json.dumps(task))
         pack(z, base, inputs, "src/", exclude, git_inputs=git_inputs)
-    if adhoc:
-        metadata.update(project=task["project"], task=task_name, requested_cpu=task["cpu"])
+    metadata.update(project=task["project"], task=task_name, requested_cpu=task["cpu"],
+                    cpu_source="explicit" if explicit else "default")
     save(d / "receipt.json", dict(host=args.host, has_outputs=bool(outputs), input_sha256=digest(d / "input.zip"),
                                   prepare_seconds=time.monotonic()-start, upload_bytes=(d / "input.zip").stat().st_size,
                                   **metadata))
@@ -910,6 +974,81 @@ def snapshot(args, d):
         print(f"outload: job {d.name} (host={args.host}, lane={lane}, cwd={cwd})", file=sys.stderr, flush=True)
     else:
         print(d.name, flush=True)
+
+
+def probe_interface(connection):
+    if sys.platform != "darwin" or not connection:
+        return None
+    try:
+        source, _, peer, _ = connection.split()
+        source = ipaddress.ip_address(source.split("%", 1)[0])
+        peer = ipaddress.ip_address(peer.split("%", 1)[0])
+    except ValueError:
+        return None
+    destination = str(peer)
+    if peer.version == 6 and peer.is_link_local:
+        # SSH reports scope identifiers from the worker's network namespace.
+        config = subprocess.run(["/sbin/ifconfig", "-a"], text=True, capture_output=True)
+        scopes = set()
+        for address, scope in re.findall(r"^\s*inet6\s+([a-fA-F0-9:]+)%([^\s]+)", config.stdout, re.M):
+            if ipaddress.IPv6Address(address) == source:
+                scopes.add(scope)
+        if config.returncode or len(scopes) != 1:
+            return None
+        destination += "%" + scopes.pop()
+    route = subprocess.run(["/sbin/route", "-n", "get", "-inet6" if peer.version == 6 else "-inet",
+                            destination], text=True, capture_output=True)
+    match = re.search(r"^\s*interface:\s*(\S+)", route.stdout, re.M)
+    return match[1] if route.returncode == 0 and match else None
+
+
+def show_probe(host):
+    info = json.loads(call(host, "probe", "", stdout=subprocess.PIPE).stdout)
+    connection = info.get("ssh_connection") if host != "local" else None
+    print(json.dumps(info | dict(host=host, ssh_connection=connection, interface=probe_interface(connection))))
+
+
+def show_stats(args):
+    query = {}
+    if args.project or args.task:
+        base = Path.cwd().resolve()
+        root, common = repository_context(base)
+        config_base = root
+        if args.task:
+            for directory in (base, *base.parents):
+                if any((directory / f).is_file() for f in ("outload.toml", "outload.json")):
+                    config_base = directory
+                    break
+                if directory == root:
+                    break
+        query["project"] = project_name(project_config(config_base, optional=True), config_base, root, common)
+    if args.task:
+        query["task"] = args.task
+    if args.limit is not None:
+        if args.limit < 1 or args.limit > 2**63 - 1:
+            raise ValueError("--limit must be a positive 64-bit integer")
+        query["limit"] = args.limit
+    if args.task and args.limit is None:
+        query = [query["project"], args.task]
+    action = "stats-filter" if isinstance(query, dict) and query else "stats"
+    result = json.loads(call(args.host, action, json.dumps(query) if query else "", stdout=subprocess.PIPE).stdout)
+    for row in result["recent"]:
+        directory = clientdir(row["id"])
+        receipt = directory / "receipt.json"
+        local = read(receipt) if receipt.exists() else {}
+        if local.get("host") != args.host:
+            local = {}
+        transfer = {}
+        received = {}
+        if local:
+            if (directory / "transfer.json").exists():
+                transfer = read(directory / "transfer.json")
+            if (directory / "received.json").exists():
+                received = read(directory / "received.json")
+        row.update(prepare_seconds=local.get("prepare_seconds"), upload_seconds=transfer.get("upload_seconds"),
+                   ready_seconds=transfer.get("ready_seconds"), ssh_connection=transfer.get("ssh_connection"),
+                   download_seconds=received.get("download_seconds"), download_bytes=received.get("bytes"))
+    print(json.dumps(result))
 
 
 def client(args):
@@ -932,25 +1071,22 @@ def client(args):
             result.update(client_gc(options))
         print(json.dumps(result | {"dry_run": args.dry_run}))
         return int(bool(result.get("client_errors") or result.get("worker_errors")))
-    periodic("client", lambda: client_gc({}))
+    if args.action != "probe":
+        periodic("client", lambda: client_gc({}))
     if args.action == "register":
         save(default, args.host)
         return
-    if args.action in {"submit", "run", "exec", "stats"}:
-        if args.action != "stats" and os.environ.get("OUTLOAD_EXECUTING") == "1":
+    if args.action in {"submit", "run", "exec", "stats", "probe"}:
+        if args.action in {"submit", "run", "exec"} and os.environ.get("OUTLOAD_EXECUTING") == "1":
             raise ValueError("recursive offload from a worker task")
         args.host = args.host or (read(default) if default.exists() else None)
         if not args.host:
             raise ValueError("NOT submitted; register a default worker or pass --host" if args.action == "exec"
                              else "register a default worker or pass --host")
+    if args.action == "probe":
+        return show_probe(args.host)
     if args.action == "stats":
-        query = ""
-        if args.task:
-            base = Path.cwd().resolve()
-            project = project_config(base).get("project", {}).get("name", base.name)
-            query = json.dumps([project, args.task])
-        call(args.host, "stats", query)
-        return
+        return show_stats(args)
     if args.action == "setup":
         capacity = args.cpu_budget
         if args.capacity is not None:
@@ -1061,8 +1197,9 @@ def client_job(args, jid, d):
         else:
             started = time.monotonic()
             with (d / "input.zip").open("rb") as src:
-                call(host, "submit", jid, stdin=src, stdout=subprocess.DEVNULL)
-            save(d / "transfer.json", dict(upload_seconds=time.monotonic() - started))
+                reply = call(host, "submit", jid, stdin=src, stdout=subprocess.PIPE).stdout
+            save(d / "transfer.json", dict(upload_seconds=time.monotonic() - started,
+                                                ssh_connection=connection_from_reply(host, reply)))
         (d / "input.zip").unlink(missing_ok=True)
         if args.action in {"run", "exec"}:
             adhoc = args.action == "exec"
@@ -1186,6 +1323,10 @@ def main():
     stats = commands.add_parser("stats", help="show worker CPU measurements")
     stats.add_argument("task", nargs="?")
     stats.add_argument("--host")
+    stats.add_argument("--project", action="store_true", help="filter by the current project")
+    stats.add_argument("--limit", type=int, help="number of recent jobs (default 100); summary uses all matches")
+    probe = commands.add_parser("probe", help="inspect the current SSH connection, interface and worker CPU budget")
+    probe.add_argument("--host")
     execute = commands.add_parser("exec", help="run a command in any Git worktree",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""Examples:
   outload exec -- cargo test --workspace
