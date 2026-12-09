@@ -166,6 +166,9 @@ def shared_budget(root, state, first, second, run):
             time.sleep(0.05)
             heavy_status = json.loads(run("status", heavy).stdout)
         other = run("submit", "budget", cwd=second).stdout.strip()
+        # A later job in a separate lane fits the remaining 50 units. Its completion
+        # proves dispatch considered the earlier 100-unit job while the gate was closed.
+        run("exec", "--cpu", "50", "--lane", "budget-witness", "--", "true", cwd=second)
         waiting = json.loads(run("status", other).stdout)
         assert (heavy_status["state"], heavy_status["cpu_source"], heavy_status["reserved_cpu"]) == ("running", "auto", 250)
         assert waiting["lane"] != heavy_status["lane"]
