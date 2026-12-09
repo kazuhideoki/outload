@@ -195,6 +195,7 @@ inputs = []
         stats = json.loads(cmd("stats", "build", "--limit", "1").stdout)
         assert stats["summary"][0]["samples"] == 4 and len(stats["recent"]) == 1
         row = stats["recent"][0]
+        assert row["cpu_source"] == "auto"
         assert row["id"] == kept and row["mode"] == "task" and len(row["command_key"]) == 64
         assert row["input_bytes"] > 0 and row["result_bytes"] == row["download_bytes"] > 0
         assert all(row[key] >= 0 for key in ("prepare_seconds", "upload_seconds", "queue_seconds",

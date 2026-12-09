@@ -16,6 +16,7 @@ import shutil
 import signal
 import stat
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -585,6 +586,22 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def cpu_request(con, spec):
+    explicit = spec.get("cpu_explicit")
+    if explicit is False and spec.get("command_key"):
+        rows = con.execute("""SELECT 100.0*m.cpu_seconds/m.elapsed
+            FROM measurements m JOIN jobs j USING(id)
+            WHERE m.command_key=? AND j.state='succeeded' AND m.cpu_seconds IS NOT NULL AND m.elapsed>0
+            ORDER BY j.submitted DESC,j.id LIMIT 5""", (spec["command_key"],))
+        samples = [row[0] for row in rows]
+        if samples:
+            return max(1, int(statistics.median(samples) + 0.5)), "auto"
+        return 100, "default"
+    cpu = spec["cpu"] if "cpu" in spec else 100 * positive(spec.get("slots", 1))
+    source = None if explicit is None else ("explicit" if explicit else "default")
+    return positive(cpu), source
+
+
 def accept(con, jid):
     directory = jobdir(jid)
     directory.mkdir(parents=True, exist_ok=True)
@@ -607,9 +624,7 @@ def accept(con, jid):
             target = directory / "input.zip"
             target.unlink(missing_ok=True)  # Recover a pre-commit upload after a crash.
             os.link(path, target)
-            cpu = spec["cpu"] if "cpu" in spec else 100 * positive(spec.get("slots", 1))
-            explicit = spec.get("cpu_explicit")
-            source = None if explicit is None else ("explicit" if explicit else "default")
+            cpu, source = cpu_request(con, spec)
             con.execute("""INSERT INTO measurements
                 (id,project,task,requested,mode,cwd,command_key,command_label,cpu_source)
                 VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -618,7 +633,7 @@ def accept(con, jid):
                  command_label(spec["command"]), source))
             con.execute("""INSERT INTO jobs(id,digest,lane,slots,state,submitted,has_outputs,input_bytes)
                         VALUES(?,?,?,?,'queued',?,?,?)""",
-                        (jid, checksum, spec["lane"], positive(cpu), time.time(), bool(spec.get("outputs")),
+                        (jid, checksum, spec["lane"], cpu, time.time(), bool(spec.get("outputs")),
                          path.stat().st_size))
 
 
@@ -704,6 +719,11 @@ def worker(action, arg):
     if action in {"submit", "status"}:
         if action == "submit":
             info["ssh_connection"] = os.getenv("SSH_CONNECTION")
+        measurement = con.execute("SELECT requested AS requested_cpu,cpu_source FROM measurements WHERE id=?",
+                                  (arg,)).fetchone()
+        if measurement:
+            info.update(measurement)
+        info["reserved_cpu"] = info["slots"] if info["started"] is not None else None
         info["cpu"] = info["slots"]
         info["slots"] = (info["cpu"] + 99) // 100
         print(json.dumps(info))
@@ -1264,6 +1284,9 @@ def client_job(args, jid, d):
         confirm_delivery(host, jid, args.release, required=args.release)
     else:
         info = poll_job(host, jid, wait=args.action == "wait")
+        for field in ("requested_cpu", "cpu_source"):
+            if field in info:
+                receipt.pop(field, None)
         info.update(receipt, received=(d / "received.json").exists())
         if (d / "transfer.json").exists():
             info.update(read(d / "transfer.json"))
@@ -1342,13 +1365,13 @@ and Keychain operations on the client. Combined stdout + stderr is printed
 after completion. Job IDs, artifact paths and recovery advice go to stderr.
 Follow recovery advice; an exit code alone cannot establish non-submission.""")
     execute.add_argument("--host", help="worker SSH alias (default: registered worker)")
-    execute.add_argument("--cpu", type=int, help="CPU reservation estimate (100 = one core; default 100)")
+    execute.add_argument("--cpu", type=int, help="override automatic CPU request (100 = one core); otherwise use recent successful runs, initially 100")
     execute.add_argument("--lane", default="default", help="worker workspace name (default: default)")
     execute.add_argument("--output", default=[], action="append", metavar="PATH", help="return a caller-relative path (repeatable)")
     execute.add_argument("--dest", help="publish outputs to a new directory under an existing parent (default: temporary, 3d)")
     execute.add_argument("--keep", action="store_true", help="keep worker results available after delivery")
     execute.add_argument("--exclude", default=[], action="append", metavar="PATTERN", help="exclude a Git-root-relative pattern (repeatable)")
-    execute.add_argument("--dry-run", action="store_true", help="list selected inputs as JSON without connecting or creating state")
+    execute.add_argument("--dry-run", action="store_true", help="preview inputs offline; an implicit CPU value of 100 is the fallback before worker lookup")
     execute.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
     for name in ("run", "submit"):
         sub = commands.add_parser(name, help=f"{name} a repository-defined task")
