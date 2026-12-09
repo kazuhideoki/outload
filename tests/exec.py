@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 
@@ -65,6 +66,21 @@ def main():
 
         run("setup", host, "--cpu-budget", "300", "--no-pause-on-memory-pressure")
         run("register", host)
+        # Linked worktrees share estimates, independent clones and explicit requests do not.
+        args = ("--", "true")
+        first_run = job(run("exec", *args))
+        first_row = json.loads(run("stats", "--project", "--limit", "1").stdout)["recent"][0]
+        assert first_row["id"] == first_run and first_row["cpu_source"] == "default"
+        expected = max(1, int(100 * first_row["cpu_seconds"] / first_row["elapsed"] + 0.5))
+        auto = job(run("exec", *args, cwd=linked / "frontend"))
+        status = json.loads(run("status", auto).stdout)
+        assert (status["requested_cpu"], status["cpu_source"]) == (expected, "auto")
+        explicit = job(run("exec", "--cpu", "370", *args))
+        status = json.loads(run("status", explicit).stdout)
+        assert (status["requested_cpu"], status["reserved_cpu"], status["cpu_source"]) == (370, 300, "explicit")
+        (second / "frontend").mkdir()
+        independent = job(run("exec", *args, cwd=second / "frontend"))
+        assert json.loads(run("status", independent).stdout)["cpu_source"] == "default"
         assert "recursive" in run("exec", "--", "true", extra={"OUTLOAD_EXECUTING": "1"}, code=1).stderr
         run("exec", "--dry-run", "--", "true", extra={"OUTLOAD_EXECUTING": "1"})
         script = ("import os,sys; from pathlib import Path; "
@@ -137,6 +153,7 @@ cd "$TEST_REMOTE" || exit 1
 export OUTLOAD_HOME="$TEST_REMOTE/.outload"
 export SSH_CONNECTION="127.0.0.1 12345 127.0.0.1 22"
 case "$TEST_FAULT:$remote_command" in
+    unknown:*_worker\ lookup*) echo null; exit 0 ;;
     offline:*|old:*submit-exec*) exit 255 ;;
     ack:*_worker\ submit*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
     wait:*_worker\ status*|logs:*_worker\ logs*|release:*_worker\ release*) exit 255 ;;
@@ -159,6 +176,9 @@ exec /bin/sh -c "$remote_command"
     command = ("--", "sh", "-c", "echo done >result; echo ok")
     for fault in ("old", "offline", "ack", "wait", "logs", "receive", "release"):
         opts = options[:-1] if fault == "release" else options
+        if fault == "ack":
+            with sqlite3.connect(remote / ".outload/queue.db") as con:
+                con.execute("UPDATE measurements SET cpu_seconds=elapsed*0.25")
         result = run(*opts, "--dest", fault, *command, extra=settings | {"TEST_FAULT": fault},
                      code=0 if fault == "release" else 1)
         jid = job(result)
@@ -174,7 +194,25 @@ exec /bin/sh -c "$remote_command"
             continue
         if fault == "ack":
             assert f"outload resume {jid}" in result.stderr
-            run("resume", jid, extra=settings)
+            run("wait", jid, extra=settings)
+            before = json.loads(run("status", jid, extra=settings).stdout)
+            assert (before["cpu_source"], before["requested_cpu"]) == ("auto", 25)
+            # Complete another matching job, then give this isolated history deterministic timings.
+            run(*options, "--dest", "new-history", *command, extra=settings)
+            with sqlite3.connect(remote / ".outload/queue.db") as con:
+                con.execute("UPDATE measurements SET cpu_seconds=elapsed*5 WHERE command_key=?", (before["command_key"],))
+            later = job(run(*options, "--dest", "after-change", *command, extra=settings))
+            assert json.loads(run("status", later, extra=settings).stdout)["requested_cpu"] == 500
+            assert before["requested_cpu"] != 500
+            # A stale lookup forces resume to send the saved bytes through accept again.
+            run("resume", jid, extra=settings | {"TEST_FAULT": "unknown"})
+            restored = json.loads(run("status", jid, extra=settings).stdout)
+            rows = json.loads(run("stats", "--host", "fake", extra=settings).stdout)["recent"]
+            row = next(row for row in rows if row["id"] == jid)
+            for field in ("cpu_source", "requested_cpu", "reserved_cpu", "started"):
+                assert restored[field] == before[field]
+                if field != "started":
+                    assert row[field] == restored[field]
         else:
             assert f"outload {fault} {jid}" in result.stderr
         run("wait", jid, extra=settings)
