@@ -29,7 +29,7 @@ if args.phase == "before":
     (repo/"sample").write_text("before cable removal\n")
     with zipfile.ZipFile(repo/"sample.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.write(repo/"sample", "sample")
-    (repo/"outload.toml").write_text('[tasks.cable]\ninputs=["sample","sample.zip"]\ncommand=["cp","sample","result"]\noutputs=["result","sample.zip"]\n')
+    subprocess.run(["git","init","-q",repo],check=True)
     shim = root/"ssh"
     shim.write_text('#!/bin/sh\nexec /usr/bin/ssh -4 -o HostName="$BRIDGE_IP" "$@"\n')
     shim.chmod(0o700)
@@ -37,7 +37,7 @@ if args.phase == "before":
     actual = connection(["ssh","-4","-o","HostName="+args.bridge_ip])
     if actual.split()[2] != args.bridge_ip:
         raise ValueError("SSH did not use the requested bridge address")
-    jid = call("submit","cable","--host",args.host)
+    jid = call("submit","--host",args.host,"--output","result","--output","sample.zip","--","cp","sample","result")
     (root/"jid").write_text(jid)
     (root/"original.zip").write_bytes((repo/"sample.zip").read_bytes())
     (repo/"sample.zip").unlink()
