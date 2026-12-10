@@ -135,9 +135,15 @@ def main():
         cmd = ("sh", "-c", 'test "$CONFIG" = stg && test "$(cat .work/build-info)" = prepared && '
                'mkdir -p .work/cache && touch .work/cache/warm && cp .work/build-info .work/cache/out')
         opts = ("exec", "--json", "--output", ".work/cache/out")
+        seeded = first / ".work/cache/input"
+        seeded.parent.mkdir()
+        seeded.write_text("seed")
+        include = ("--include", ".work", "--exclude", ".work/cache", "--include", ".work/cache/input")
+        preview = json.loads(run("exec", "--dry-run", *include, "--", "true", cwd=first).stdout)
+        assert preview["files"].count(".work/cache/input") == 1
         response = json.loads(run(*opts, "--env", "CONFIG=stg", "--", *cmd, cwd=first).stdout)
         assert Path(response["outputs"][0]).read_text() == "prepared"
-        run(*opts, "--", "sh", "-c", "test -e .work/cache/warm && test ! -e .work/cache/out && exit 7",
+        run(*opts, *include, "--", "sh", "-c", "test -e .work/cache/input && test -e .work/cache/warm && test ! -e .work/cache/out && exit 7",
             cwd=first, code=7)
         run(*opts, "--", "true", cwd=first, code=1)
         run("exec", "--dry-run", "--include", ".env.test", "--", "true", cwd=first, code=1)

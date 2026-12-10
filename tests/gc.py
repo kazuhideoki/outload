@@ -249,7 +249,6 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
         cmd("gc", "--worker-only", "--older-than", "0", "--include-unreceived")
         assert not archive.exists()
 
-        # Migrate a v1 database and retain its old job without inferring receipt.
         assert cmd("gc", "--older-than", "3", ok=False).returncode == 2
         empty = json.loads(cmd("exec", "--json", "--", "true").stdout)["job"]
         assert not list((home / "jobs" / empty).glob("*.zip"))

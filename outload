@@ -79,12 +79,15 @@ def strings(items):
     return items
 
 
-def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False, preview=None):
-    seen = set()
+def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False, preview=None, seen=None, include_root=None):
+    if seen is None:
+        seen = set()
 
     def add(path):
         name = path.relative_to(base).as_posix()
         ancestors = [name, *(str(p) for p in Path(name).parents if p != Path("."))]
+        if include_root is not None:
+            ancestors = [part for part in ancestors if include_root in Path(part).parents]
         if name in seen or ".git" in Path(name).parts or any(
             fnmatch.fnmatchcase(part, pat) for pat in exclude for part in ancestors
         ):
@@ -159,23 +162,26 @@ def discard(path):
         shutil.rmtree(path)
 
 
-def refresh(source, work, preserve=(), prefix=Path()):
+def refresh(source, work, preserve=frozenset(), prefix=Path()):
     """Mirror source into the stable lane, keeping dependency caches and unchanged mtimes."""
     if work.is_symlink():
         raise ValueError("workspace must be a real directory")
     work.mkdir(exist_ok=True)
     for old in work.iterdir():
-        incoming = source / old.name
-        if not incoming.exists() and not incoming.is_symlink():
+        incoming = source / old.name if source is not None else None
+        if incoming is None or not os.path.lexists(incoming):
+            if prefix in preserve or not preserve.isdisjoint(prefix.parents):
+                continue
             relative = prefix / old.name
             if old.is_dir() and not old.is_symlink():
                 if relative in preserve or old.name in {"node_modules", "target"}:
                     continue
                 if any(relative in path.parents for path in preserve):
-                    with tempfile.TemporaryDirectory(dir=source.parent) as empty:
-                        refresh(Path(empty), old, preserve, relative)
+                    refresh(None, old, preserve, relative)
                     continue
             discard(old)
+    if source is None:
+        return
     for path in source.iterdir():
         dest = work / path.name
         if path.is_dir() and not path.is_symlink():
@@ -540,8 +546,8 @@ def execute_command(directory, command, env, cwd, *, supervisor=None, lockfd=Non
         while proc.poll() is None:
             if (directory / "cancel").exists():
                 break
-            if supervisor is not None:
-                os.kill(supervisor, 0)
+            if supervisor is not None and try_lock(supervisor):
+                break
             try:
                 proc.wait(timeout=0.15)
             except subprocess.TimeoutExpired:
@@ -557,15 +563,19 @@ def execute_command(directory, command, env, cwd, *, supervisor=None, lockfd=Non
 
 def session_command(config_path):
     directory = config_path.parent
-    config = read(config_path)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    try:
-        result = execute_command(directory, config["command"], dict(os.environ) | config["env"],
-                                 config["cwd"], supervisor=config["supervisor"])
-    except Exception as error:
-        print(f"outload: {error}", file=sys.stderr, flush=True)
-        result = (1, 0, 0)
-    save(directory / "session-result.json", result)
+    with config_path.open() as supervisor, (directory / "runner.lock").open("a") as lane:
+        fcntl.flock(lane, fcntl.LOCK_SH)
+        if try_lock(supervisor):
+            return
+        config = json.load(supervisor)
+        try:
+            result = execute_command(directory, config["command"], dict(os.environ) | config["env"],
+                                     config["cwd"], supervisor=supervisor, lockfd=lane.fileno())
+        except Exception as error:
+            print(f"outload: {error}", file=sys.stderr, flush=True)
+            result = (1, 0, 0)
+        save(directory / "session-result.json", result)
 
 
 def run_in_session(domain, directory, command, env, cwd):
@@ -573,22 +583,25 @@ def run_in_session(domain, directory, command, env, cwd):
     config = directory / "session.json"
     plist = directory / "session.plist"
     outcome = directory / "session-result.json"
-    save(config, dict(command=command, env=env, cwd=str(cwd), supervisor=os.getpid()))
+    save(config, dict(command=command, env=env, cwd=str(cwd)))
     plist.write_bytes(plistlib.dumps(dict(Label=label, RunAtLoad=True,
         ProgramArguments=[sys.executable, str(SCRIPT), "_session", str(config)],
         StandardOutPath=str(directory / "log"), StandardErrorPath=str(directory / "log"))))
     target = domain + "/" + label
     try:
-        subprocess.run(["/bin/launchctl", "bootstrap", domain, plist], check=True)
-        while not outcome.is_file():
-            if (directory / "cancel").exists():
-                return 130, 0, 0
-            info = subprocess.run(["/bin/launchctl", "print", target], capture_output=True)
-            if info.returncode or b"state = not running" in info.stdout:
-                if not outcome.is_file():
-                    raise RuntimeError("login session ended before the command reported completion")
-            time.sleep(0.25)
-        return read(outcome)
+        with config.open() as supervisor:
+            fcntl.flock(supervisor, fcntl.LOCK_EX)
+            subprocess.run(["/bin/launchctl", "bootstrap", domain, plist], check=True)
+            startup_deadline = time.monotonic() + 30
+            while not outcome.is_file():
+                info = subprocess.run(["/bin/launchctl", "print", target], capture_output=True)
+                idle = b"state = not running" in info.stdout
+                exited = re.search(rb"(?m)^\s*runs = [1-9]\d*\s*$", info.stdout)
+                if info.returncode or (idle and (exited or time.monotonic() >= startup_deadline)):
+                    if not outcome.is_file():
+                        raise ValueError("login session ended before the command reported completion")
+                time.sleep(0.25)
+            return read(outcome)
     finally:
         subprocess.run(["/bin/launchctl", "bootout", target], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
@@ -622,6 +635,8 @@ def validate_result(archive, outputs):
         kind = stat.S_IFMT(mode)
         if kind not in {0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK}:
             raise ValueError("unsupported result archive entry")
+        if kind and (kind == stat.S_IFDIR) != item.is_dir():
+            raise ValueError("inconsistent result archive entry type")
         kinds[name] = "dir" if item.is_dir() else "file"
         if path.parts[0] == "__MACOSX":
             if kind == stat.S_IFLNK:
@@ -687,7 +702,7 @@ def archive_outputs(path, cwd, names):
         stage.mkdir()
         for name in names:
             source = cwd / rel(name)
-            if source.is_symlink() or not source.resolve().is_relative_to(cwd):
+            if source.is_symlink() or any(p.is_symlink() for p in source.parents if p.is_relative_to(cwd)) or not source.resolve().is_relative_to(cwd):
                 raise ValueError(f"invalid output: {name}")
             dest = stage / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -705,6 +720,9 @@ def run_job(jid, lockfd):
         con.execute("BEGIN IMMEDIATE")
         if state(con, jid)["state"] != "running":
             return
+        # The session runner and its child share this lease. Only an exclusive
+        # lock lets dispatch declare the lane idle after a supervisor failure.
+        fcntl.flock(lockfd, fcntl.LOCK_SH)
     code = 1
     result_bytes = None
     try:
@@ -717,16 +735,15 @@ def run_job(jid, lockfd):
             source.mkdir()
             spec = json.loads(z.read("task.json"))
             unpack(z, source, "src/")
-            relative_cwd = Path(spec["cwd"])
-            for output in spec["outputs"]:
-                relative = relative_cwd / rel(output)
-                old = work / relative
-                if (not old.parent.resolve().is_relative_to(work.resolve()) or
-                        any(p.is_symlink() for p in old.parents if p.is_relative_to(work))):
-                    raise ValueError(f"output outside workspace: {output}")
-                if not os.path.lexists(source / relative) and os.path.lexists(old):
-                    discard(old)
+            outputs = [Path(spec["cwd"]) / rel(name) for name in spec["outputs"]]
+            generated = [path for path in outputs if not os.path.lexists(source / path)]
             refresh(source, work, {rel(name) for name in spec["preserve"]})
+            for path in outputs:
+                old = work / path
+                if any(p.is_symlink() for p in old.parents if p.is_relative_to(work)):
+                    raise ValueError(f"symlink ancestor in output: {path}")
+                if path in generated and os.path.lexists(old):
+                    discard(old)
             discard(source)
         workdir = work
         if spec.get("cwd", ".") != ".":
@@ -868,13 +885,18 @@ def worker(action, arg):
                 directory = Path(tmp)
                 output = directory / "capabilities.json"
                 command = [sys.executable, str(SCRIPT), "_capabilities", str(output), arg]
-                if domain:
-                    code, _, _ = run_in_session(domain, directory, command, {}, directory)
-                else:
-                    code = subprocess.run(command).returncode
-                if code:
-                    raise RuntimeError("could not inspect worker capabilities")
-                info.update(read(output))
+                try:
+                    if domain:
+                        code, _, _ = run_in_session(domain, directory, command, {}, directory)
+                    else:
+                        code = subprocess.run(command).returncode
+                    if code:
+                        raise RuntimeError("could not inspect worker capabilities")
+                    info.update(read(output))
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    info.update(signing_identities=None, capability_error=str(error))
+                    if arg:
+                        info["notary_profile_accessible"] = None
         print(json.dumps(info))
         return
     if action not in {"gc", "gc-prune", "ack", "release", "submit-command"}:
@@ -1186,7 +1208,7 @@ def snapshot(args, d):
     inputs = [name for name in inputs if not any(part in {"node_modules", "target", ".outload"}
               or part.startswith(".env") for part in Path(name).parts)]
     requested = {rel(name) for name in strings(project.get("include", [])) + args.include}
-    extra = sorted(str(path) for path in requested if requested.isdisjoint(path.parents))
+    extra = sorted(str(path) for path in requested)
     reserved = [".git", ".outload", ".env*", ".npmrc"]
     for name in extra:
         parts = rel(name).parts
@@ -1196,11 +1218,10 @@ def snapshot(args, d):
 
     def pack_inputs(z, preview=None):
         pack(z, base, inputs, "src/", exclude, git_inputs=True, preview=preview)
+        seen = set()
         for name in extra:
-            parents = [name, *(str(p) for p in rel(name).parents if p != Path("."))]
-            nested_exclusions = [pattern for pattern in exclude
-                                 if not any(fnmatch.fnmatchcase(part, pattern) for part in parents)]
-            pack(z, base, [name], "src/", nested_exclusions + reserved, preview=preview)
+            pack(z, base, [name], "src/", exclude, preview=preview, seen=seen, include_root=rel(name))
+
 
     if args.dry_run:
         preview = []
@@ -1468,6 +1489,8 @@ def client_job(args, jid, d):
                         receive.append(str(Path(args.dest).absolute()))
                     if not args.keep:
                         receive.append("--release")
+                    if args.json:
+                        receive.append("--json")
                     if step == "receive":
                         commands.clear()
                     commands.append(shlex.join(receive))
