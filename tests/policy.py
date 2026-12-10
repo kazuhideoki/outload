@@ -49,22 +49,7 @@ cache.write_text(value)
 Path("report").write_text(value)
 print(sum(x*x for x in range(500000)))
 """)
-        (repo / "outload.toml").write_text("""
-[project]
-name = "policy-fixture"
-[tasks.build]
-cpu = 180
-lane = "build"
-exclude = [".*"]
-command = ["python3", "task.py"]
-outputs = ["report"]
-[tasks.sleep]
-cpu = 25
-command = ["sleep", "120"]
-[tasks.hold]
-cpu = 25
-command = ["sleep", "120"]
-""")
+        (repo / "outload.toml").write_text('[project]\nname="policy-fixture"\nexclude=[".*"]\n')
         run("setup", host, "--cpu-budget", "150", "--min-free-gib", "999999999")
         run("register", host)
         for value in ("one", "two"):
@@ -72,24 +57,24 @@ command = ["sleep", "120"]
                 (repo / "source").write_text(value)
                 (repo / "old").unlink()
             dest = Path(tmp) / value
-            result = run("run", "build", "--dest", str(dest))
+            result = run("exec", "--cpu", "180", "--json", "--dest", str(dest), "--output", "report", "--", "python3", "task.py")
             assert (dest / "report").read_text() == value
-            jid = result.stdout.splitlines()[0]
+            jid = json.loads(result.stdout)["job"]
             assert json.loads(run("status", jid).stdout)["cpu"] == 150
-        rejected = run("run", "build", "--dest", str(dest), check=False)
+        rejected = run("exec", "--cpu", "180", "--json", "--dest", str(dest), "--output", "report", "--", "python3", "task.py", check=False)
         assert rejected.returncode != 0 and not rejected.stdout.strip()
-        stats = json.loads(run("stats", "build").stdout)
+        stats = json.loads(run("stats", "--project").stdout)
         assert stats["summary"][0]["samples"] >= 2
         recent = stats["recent"][0]
         assert recent["cpu_source"] == "explicit" and recent["requested_cpu"] == 180 and recent["reserved_cpu"] == 150
         assert recent["cpu_seconds"] > 0 and recent["elapsed"] > 0 and recent["measured_cpu"] > 0
 
-        first = run("submit", "sleep").stdout.strip()
+        first = run("submit", "--cpu", "25", "--lane", "sleep", "--", "sleep", "120").stdout.strip()
         for _ in range(20):
             if json.loads(run("status", first).stdout)["state"] == "running":
                 break
             time.sleep(0.15)
-        second = run("submit", "hold").stdout.strip()
+        second = run("submit", "--cpu", "25", "--lane", "hold", "--", "sleep", "120").stdout.strip()
         time.sleep(1)
         assert json.loads(run("status", second).stdout)["state"] == "queued"
         run("cancel", second)

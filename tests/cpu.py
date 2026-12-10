@@ -31,7 +31,5 @@ for jid in range(20, 25):
     sample(jid, 304.5, submitted=2)
 assert cpu_request(con, spec) == (305, "auto")
 assert cpu_request(con, spec | {"cpu": 20, "cpu_explicit": True}) == (20, "explicit")
-assert cpu_request(con, {"slots": 2, "cpu_explicit": True}) == (200, "explicit")
-assert cpu_request(con, {"slots": 2}) == (200, None)
 assert cpu_request(con, {"cpu": 100, "cpu_explicit": False}) == (100, "default")
 print("PASS: CPU request defaults, sample eligibility, latest five, median and explicit overrides")

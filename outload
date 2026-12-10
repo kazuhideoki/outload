@@ -8,6 +8,8 @@ import hashlib
 import ipaddress
 import json
 import os
+import plistlib
+import unicodedata
 from pathlib import Path
 import re
 import shlex
@@ -55,7 +57,7 @@ def read(path):
 
 def positive(value):
     if type(value) is not int or value < 1:
-        raise ValueError("capacity and slots must be positive integers")
+        raise ValueError("expected a positive integer")
     return value
 
 
@@ -77,17 +79,22 @@ def strings(items):
     return items
 
 
-def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False, preview=None):
-    seen = set()
+def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False, preview=None, seen=None, include_root=None):
+    if seen is None:
+        seen = set()
 
     def add(path):
         name = path.relative_to(base).as_posix()
         ancestors = [name, *(str(p) for p in Path(name).parents if p != Path("."))]
+        if include_root is not None:
+            ancestors = [part for part in ancestors if include_root in Path(part).parents]
         if name in seen or ".git" in Path(name).parts or any(
             fnmatch.fnmatchcase(part, pat) for pat in exclude for part in ancestors
         ):
             return
         seen.add(name)
+        if prefix and any(part.startswith(".env") or part in {".outload", ".npmrc"} for part in path.relative_to(base).parts):
+            return
         if path.is_symlink() and prefix:
             target = os.readlink(path)
             if os.path.isabs(target) or not path.resolve().is_relative_to(base):
@@ -155,22 +162,32 @@ def discard(path):
         shutil.rmtree(path)
 
 
-def refresh(source, work):
+def refresh(source, work, preserve=frozenset(), prefix=Path()):
     """Mirror source into the stable lane, keeping dependency caches and unchanged mtimes."""
     if work.is_symlink():
         raise ValueError("workspace must be a real directory")
     work.mkdir(exist_ok=True)
     for old in work.iterdir():
-        incoming = source / old.name
-        if not incoming.exists() and not incoming.is_symlink():
-            if old.name not in {"node_modules", "target"} or old.is_symlink() or not old.is_dir():
-                discard(old)
+        incoming = source / old.name if source is not None else None
+        if incoming is None or not os.path.lexists(incoming):
+            if prefix in preserve or not preserve.isdisjoint(prefix.parents):
+                continue
+            relative = prefix / old.name
+            if old.is_dir() and not old.is_symlink():
+                if relative in preserve or old.name in {"node_modules", "target"}:
+                    continue
+                if any(relative in path.parents for path in preserve):
+                    refresh(None, old, preserve, relative)
+                    continue
+            discard(old)
+    if source is None:
+        return
     for path in source.iterdir():
         dest = work / path.name
         if path.is_dir() and not path.is_symlink():
             if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
                 discard(dest)
-            refresh(path, dest)
+            refresh(path, dest, preserve, prefix / path.name)
         else:
             if not path.is_symlink() and not dest.is_symlink() and dest.is_file():
                 incoming, current = path.stat(), dest.stat()
@@ -183,32 +200,26 @@ def refresh(source, work):
 def db():
     con = sqlite3.connect(ROOT / "queue.db", timeout=30)
     con.row_factory = sqlite3.Row
-    con.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, digest TEXT, lane TEXT, slots INTEGER, state TEXT, submitted REAL, started REAL, finished REAL, code INTEGER)")
-    con.execute("CREATE TABLE IF NOT EXISTS host_policy (id INTEGER PRIMARY KEY, spec TEXT NOT NULL)")
     with con:
         con.execute("BEGIN IMMEDIATE")
-        if con.execute("PRAGMA user_version").fetchone()[0] == 0:
-            con.execute("UPDATE jobs SET slots=slots*100")
-            row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
-            if row:
-                policy = json.loads(row[0])
-                policy["capacity"] *= 100
-                con.execute("UPDATE host_policy SET spec=?", (json.dumps(policy),))
-            con.execute("PRAGMA user_version=1")
-        if con.execute("PRAGMA user_version").fetchone()[0] == 1:
-            for column in ("has_outputs INTEGER", "result_received REAL", "released REAL",
-                           "input_purged REAL", "result_purged REAL"):
-                con.execute(f"ALTER TABLE jobs ADD COLUMN {column}")
-            con.execute("PRAGMA user_version=2")
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+        if version == 3:
+            con.execute("ALTER TABLE jobs RENAME COLUMN slots TO cpu")
+        elif version not in (0, 4) or (version == 0 and con.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone()):
+            raise ValueError("unsupported worker database version")
+        con.execute("""CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY, digest TEXT, lane TEXT, cpu INTEGER, state TEXT,
+            submitted REAL, started REAL, finished REAL, code INTEGER, has_outputs INTEGER,
+            result_received REAL, released REAL, input_purged REAL, result_purged REAL,
+            input_bytes INTEGER, result_bytes INTEGER)""")
+        con.execute("CREATE TABLE IF NOT EXISTS host_policy (id INTEGER PRIMARY KEY, spec TEXT NOT NULL)")
+        con.execute("""CREATE TABLE IF NOT EXISTS measurements (
+            id TEXT PRIMARY KEY, project TEXT, task TEXT, requested INTEGER, cpu_seconds REAL,
+            elapsed REAL, mode TEXT, cwd TEXT, command_key TEXT, command_label TEXT, cpu_source TEXT)""")
         con.execute("CREATE INDEX IF NOT EXISTS jobs_lane ON jobs(lane)")
-        con.execute("CREATE TABLE IF NOT EXISTS measurements (id TEXT PRIMARY KEY, project TEXT, task TEXT, requested INTEGER, cpu_seconds REAL, elapsed REAL)")
-        if con.execute("PRAGMA user_version").fetchone()[0] == 2:
-            for column in ("mode", "cwd", "command_key", "command_label", "cpu_source"):
-                con.execute(f"ALTER TABLE measurements ADD COLUMN {column} TEXT")
-            con.execute("ALTER TABLE jobs ADD COLUMN input_bytes INTEGER")
-            con.execute("ALTER TABLE jobs ADD COLUMN result_bytes INTEGER")
-            con.execute("CREATE INDEX measurements_command ON measurements(command_key)")
-            con.execute("PRAGMA user_version=3")
+        con.execute("CREATE INDEX IF NOT EXISTS measurements_command ON measurements(command_key)")
+        con.execute("PRAGMA user_version=4")
     return con
 
 
@@ -477,13 +488,13 @@ def dispatch(con, scheduler_fd):
             return True
         policy = json.loads(con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()[0])
         capacity = policy["capacity"]
-        available = capacity - sum(row["slots"] for row in running)
+        available = capacity - sum(row["cpu"] for row in running)
         lanes = {row["lane"] for row in running}
         for row in queued:
-            slots = min(capacity, row["slots"])
+            reservation = min(capacity, row["cpu"])
             if row["lane"] in lanes:
                 continue
-            if slots > available:
+            if reservation > available:
                 # After 30 seconds, reserve upcoming capacity for the oldest blocked job.
                 if time.time() - row["submitted"] >= 30:
                     break
@@ -498,11 +509,207 @@ def dispatch(con, scheduler_fd):
                     subprocess.Popen([sys.executable, SCRIPT, "_run", jid, str(lock.fileno())],
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                      start_new_session=True, pass_fds=(lock.fileno(),))
-            con.execute("UPDATE jobs SET state='running',slots=?,started=? WHERE id=?",
-                        (slots, time.time(), jid))
-            available -= slots
+            con.execute("UPDATE jobs SET state='running',cpu=?,started=? WHERE id=?",
+                        (reservation, time.time(), jid))
+            available -= reservation
             lanes.add(row["lane"])
         return True
+
+
+def capabilities(path, profile):
+    listing = subprocess.run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+                             capture_output=True, text=True, timeout=20)
+    result = {"signing_identities": re.findall(r'"(Developer ID Application: [^"]+)"', listing.stdout)}
+    if profile:
+        check = subprocess.run(["/usr/bin/xcrun", "notarytool", "history", "--keychain-profile", profile,
+                                "--output-format", "json"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=40)
+        result["notary_profile_accessible"] = check.returncode == 0
+    save(path, result)
+
+
+def login_domain():
+    if sys.platform == "darwin":
+        domain = f"gui/{os.getuid()}"
+        if subprocess.run(["/bin/launchctl", "print", domain], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0:
+            return domain
+    return None
+
+
+def execute_command(directory, command, env, cwd, *, supervisor=None, lockfd=None):
+    started = time.monotonic()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    proc = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
+                            pass_fds=(lockfd,) if lockfd is not None else ())
+    try:
+        while proc.poll() is None:
+            if (directory / "cancel").exists():
+                break
+            if supervisor is not None and try_lock(supervisor):
+                break
+            try:
+                proc.wait(timeout=0.15)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if proc.poll() is None:
+            terminate_group(proc.pid)
+        proc.wait()
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+    return proc.returncode, cpu, time.monotonic() - started
+
+
+def session_command(config_path):
+    directory = config_path.parent
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    with config_path.open() as supervisor, (directory / "runner.lock").open("a") as lane:
+        fcntl.flock(lane, fcntl.LOCK_SH)
+        if try_lock(supervisor):
+            return
+        config = json.load(supervisor)
+        try:
+            result = execute_command(directory, config["command"], dict(os.environ) | config["env"],
+                                     config["cwd"], supervisor=supervisor, lockfd=lane.fileno())
+        except Exception as error:
+            print(f"outload: {error}", file=sys.stderr, flush=True)
+            result = (1, 0, 0)
+        save(directory / "session-result.json", result)
+
+
+def run_in_session(domain, directory, command, env, cwd):
+    label = "com.outload.job." + directory.name
+    config = directory / "session.json"
+    plist = directory / "session.plist"
+    outcome = directory / "session-result.json"
+    save(config, dict(command=command, env=env, cwd=str(cwd)))
+    plist.write_bytes(plistlib.dumps(dict(Label=label, RunAtLoad=True,
+        ProgramArguments=[sys.executable, str(SCRIPT), "_session", str(config)],
+        StandardOutPath=str(directory / "log"), StandardErrorPath=str(directory / "log"))))
+    target = domain + "/" + label
+    try:
+        with config.open() as supervisor:
+            fcntl.flock(supervisor, fcntl.LOCK_EX)
+            subprocess.run(["/bin/launchctl", "bootstrap", domain, plist], check=True)
+            startup_deadline = time.monotonic() + 30
+            while not outcome.is_file():
+                info = subprocess.run(["/bin/launchctl", "print", target], capture_output=True)
+                idle = b"state = not running" in info.stdout
+                exited = re.search(rb"(?m)^\s*runs = [1-9]\d*\s*$", info.stdout)
+                if info.returncode or (idle and (exited or time.monotonic() >= startup_deadline)):
+                    if not outcome.is_file():
+                        raise ValueError("login session ended before the command reported completion")
+                time.sleep(0.25)
+            return read(outcome)
+    finally:
+        subprocess.run(["/bin/launchctl", "bootout", target], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        config.unlink(missing_ok=True)
+        plist.unlink(missing_ok=True)
+
+
+def validate_result(archive, outputs):
+    """Check the complete path tree before native extraction into an empty directory."""
+    def canonical(name):
+        return unicodedata.normalize("NFD", name).casefold()
+    kinds = {}
+    spellings = {}
+    links = {}
+    metadata_targets = set()
+    allowed = [rel(name) for name in outputs]
+    if any(out.parts[0] == "__MACOSX" for out in allowed):
+        raise ValueError("reserved result metadata path")
+    for item in archive.infolist():
+        name = item.filename.rstrip("/")
+        path = rel(name)
+        for node in (path, *path.parents):
+            if node == Path("."):
+                break
+            key = canonical(str(node))
+            if spellings.setdefault(key, str(node)) != str(node):
+                raise ValueError("ambiguous result archive path")
+        if name in kinds:
+            raise ValueError("duplicate result archive path")
+        mode = item.external_attr >> 16
+        kind = stat.S_IFMT(mode)
+        if kind not in {0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK}:
+            raise ValueError("unsupported result archive entry")
+        if kind and (kind == stat.S_IFDIR) != item.is_dir():
+            raise ValueError("inconsistent result archive entry type")
+        kinds[name] = "dir" if item.is_dir() else "file"
+        if path.parts[0] == "__MACOSX":
+            if kind == stat.S_IFLNK:
+                raise ValueError("unexpected metadata symlink")
+            if item.is_dir():
+                continue
+            if not path.name.startswith("._"):
+                raise ValueError("unexpected bundle metadata")
+            path = rel(str(Path(*path.parts[1:]).with_name(path.name[2:])))
+            metadata_targets.add(str(path))
+            # ditto emits AppleDouble records for intermediate directories as well.
+            if any(path in out.parents for out in allowed):
+                continue
+        if not any(path == out or out in path.parents or (item.is_dir() and path in out.parents) for out in allowed):
+            raise ValueError(f"undeclared result: {name}")
+        if kind == stat.S_IFLNK:
+            target = os.fsdecode(archive.read(item))
+            if target.startswith("/") or "\0" in target:
+                raise ValueError("external result symlink")
+            links[canonical(name)] = target
+    if any(str(out) not in kinds for out in allowed):
+        raise ValueError("declared output missing from result archive")
+    if metadata_targets.difference(kinds):
+        raise ValueError("bundle metadata has no corresponding archive member")
+    for name in kinds:
+        for parent in Path(name).parents:
+            if kinds.get(str(parent), "dir") != "dir":
+                raise ValueError("non-directory ancestor in result archive")
+    # Resolve component by component, including intermediate links before '..'.
+    for name in links:
+        remaining = name.split("/")
+        resolved = []
+        hops = 0
+        while remaining:
+            part = remaining.pop(0)
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                if not resolved:
+                    raise ValueError("external result symlink")
+                resolved.pop()
+                continue
+            resolved.append(part)
+            target = links.get(canonical("/".join(resolved)))
+            if target is not None:
+                hops += 1
+                if hops > 40:
+                    raise ValueError("cyclic result symlink")
+                resolved.pop()
+                remaining[:0] = target.split("/")
+        enclosing = next((out for out in allowed if Path(name).is_relative_to(Path(canonical(str(out))))), None)
+        if enclosing is None or not Path(canonical("/".join(resolved))).is_relative_to(Path(canonical(str(enclosing)))):
+            raise ValueError("symlink leaves the declared output")
+
+
+def archive_outputs(path, cwd, names):
+    if sys.platform != "darwin":
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            pack(z, cwd, names)
+        return
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        stage = Path(tmp) / "files"
+        stage.mkdir()
+        for name in names:
+            source = cwd / rel(name)
+            if source.is_symlink() or any(p.is_symlink() for p in source.parents if p.is_relative_to(cwd)) or not source.resolve().is_relative_to(cwd):
+                raise ValueError(f"invalid output: {name}")
+            dest = stage / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["/bin/cp", "-cRp", source, dest], check=True)
+        subprocess.run(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", stage, path], check=True)
+        with zipfile.ZipFile(path) as archive:
+            validate_result(archive, names)
 
 
 def run_job(jid, lockfd):
@@ -513,6 +720,9 @@ def run_job(jid, lockfd):
         con.execute("BEGIN IMMEDIATE")
         if state(con, jid)["state"] != "running":
             return
+        # The session runner and its child share this lease. Only an exclusive
+        # lock lets dispatch declare the lane idle after a supervisor failure.
+        fcntl.flock(lockfd, fcntl.LOCK_SH)
     code = 1
     result_bytes = None
     try:
@@ -525,7 +735,15 @@ def run_job(jid, lockfd):
             source.mkdir()
             spec = json.loads(z.read("task.json"))
             unpack(z, source, "src/")
-            refresh(source, work)
+            outputs = [Path(spec["cwd"]) / rel(name) for name in spec["outputs"]]
+            generated = [path for path in outputs if not os.path.lexists(source / path)]
+            refresh(source, work, {rel(name) for name in spec["preserve"]})
+            for path in outputs:
+                old = work / path
+                if any(p.is_symlink() for p in old.parents if p.is_relative_to(work)):
+                    raise ValueError(f"symlink ancestor in output: {path}")
+                if path in generated and os.path.lexists(old):
+                    discard(old)
             discard(source)
         workdir = work
         if spec.get("cwd", ".") != ".":
@@ -537,27 +755,25 @@ def run_job(jid, lockfd):
         policy = json.loads(con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()[0])
         env = dict(os.environ, OUTLOAD_CACHE=str(cache), OUTLOAD_JOB_ID=jid, OUTLOAD_EXECUTING="1",
                    PATH=policy.get("path", os.environ.get("PATH", os.defpath)))
-        started = time.monotonic()
-        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        domain = login_domain()
+        if spec["require_login"] and not domain:
+            raise ValueError("required worker login session is unavailable")
+        # Only the worker's normal environment reaches its command. The session
+        # launcher receives job overrides and PATH, never the SSH environment.
+        overrides = {"PATH": env["PATH"], "OUTLOAD_EXECUTING": "1", "OUTLOAD_JOB_ID": jid,
+                     "OUTLOAD_CACHE": str(cache)} | spec["env"]
         if not (directory / "cancel").exists():
-            proc = subprocess.Popen(spec["command"], cwd=workdir, env=env, start_new_session=True, pass_fds=(lockfd,))
-            while proc.poll() is None:
-                if (directory / "cancel").exists():
-                    terminate_group(proc.pid)
-                    break
-                try:
-                    proc.wait(timeout=0.15)
-                except subprocess.TimeoutExpired:
-                    pass
-            code = proc.wait()
-            after = resource.getrusage(resource.RUSAGE_CHILDREN)
-            cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+            if domain:
+                code, cpu, elapsed = run_in_session(domain, directory, spec["command"], overrides, workdir)
+            else:
+                code, cpu, elapsed = execute_command(directory, spec["command"], env | overrides, workdir, lockfd=lockfd)
             with con:
-                con.execute("UPDATE measurements SET cpu_seconds=?,elapsed=? WHERE id=?", (cpu, time.monotonic()-started, jid))
-        with zipfile.ZipFile(directory / "result.tmp", "w", zipfile.ZIP_DEFLATED) as z:
-            pack(z, workdir, spec["outputs"], missing_ok=code != 0)
-        os.replace(directory / "result.tmp", directory / "result.zip")
-        result_bytes = (directory / "result.zip").stat().st_size if spec["outputs"] else 0
+                con.execute("UPDATE measurements SET cpu_seconds=?,elapsed=? WHERE id=?", (cpu, elapsed, jid))
+        result_bytes = 0
+        if code == 0 and spec["outputs"]:
+            archive_outputs(directory / "result.tmp", workdir, spec["outputs"])
+            os.replace(directory / "result.tmp", directory / "result.zip")
+            result_bytes = (directory / "result.zip").stat().st_size
     except Exception as exc:
         print(f"outload: {exc}", flush=True)
         code = code or 1
@@ -597,7 +813,7 @@ def cpu_request(con, spec):
         if samples:
             return max(1, int(statistics.median(samples) + 0.5)), "auto"
         return 100, "default"
-    cpu = spec["cpu"] if "cpu" in spec else 100 * positive(spec.get("slots", 1))
+    cpu = spec["cpu"]
     source = None if explicit is None else ("explicit" if explicit else "default")
     return positive(cpu), source
 
@@ -628,10 +844,10 @@ def accept(con, jid):
             con.execute("""INSERT INTO measurements
                 (id,project,task,requested,mode,cwd,command_key,command_label,cpu_source)
                 VALUES(?,?,?,?,?,?,?,?,?)""",
-                (jid, spec.get("project", "legacy"), spec.get("task", "legacy"), cpu,
-                 spec.get("mode", "task"), spec.get("cwd", "."), spec.get("command_key"),
+                (jid, spec["project"], spec["task"], cpu,
+                 spec["mode"], spec["cwd"], spec.get("command_key"),
                  command_label(spec["command"]), source))
-            con.execute("""INSERT INTO jobs(id,digest,lane,slots,state,submitted,has_outputs,input_bytes)
+            con.execute("""INSERT INTO jobs(id,digest,lane,cpu,state,submitted,has_outputs,input_bytes)
                         VALUES(?,?,?,?,'queued',?,?,?)""",
                         (jid, checksum, spec["lane"], cpu, time.time(), bool(spec.get("outputs")),
                          path.stat().st_size))
@@ -661,14 +877,32 @@ def worker(action, arg):
         row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
         if not row:
             raise ValueError("worker is not configured")
-        print(json.dumps(dict(ssh_connection=os.getenv("SSH_CONNECTION"), cpu_budget=json.loads(row[0])["capacity"])))
+        domain = login_domain()
+        info = dict(ssh_connection=os.getenv("SSH_CONNECTION"), cpu_budget=json.loads(row[0])["capacity"],
+                    login_session=bool(domain))
+        if sys.platform == "darwin":
+            with tempfile.TemporaryDirectory(prefix="outload-probe-") as tmp:
+                directory = Path(tmp)
+                output = directory / "capabilities.json"
+                command = [sys.executable, str(SCRIPT), "_capabilities", str(output), arg]
+                try:
+                    if domain:
+                        code, _, _ = run_in_session(domain, directory, command, {}, directory)
+                    else:
+                        code = subprocess.run(command).returncode
+                    if code:
+                        raise RuntimeError("could not inspect worker capabilities")
+                    info.update(read(output))
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    info.update(signing_identities=None, capability_error=str(error))
+                    if arg:
+                        info["notary_profile_accessible"] = None
+        print(json.dumps(info))
         return
-    if action not in {"gc", "gc-prune", "ack", "release", "submit-exec"}:
+    if action not in {"gc", "gc-prune", "ack", "release", "submit-command"}:
         periodic("worker", lambda: worker_gc(con, {}, automatic=True))
-    if action in {"stats", "stats-filter"}:
+    if action == "stats":
         query = json.loads(arg) if arg else {}
-        if isinstance(query, list):  # Original project/task request.
-            query = dict(zip(("project", "task"), query))
         filters = [key for key in ("project", "task") if query.get(key) is not None]
         clauses = [key + "=?" for key in filters]
         params = [query[key] for key in filters]
@@ -680,7 +914,7 @@ def worker(action, arg):
             FROM measurements JOIN jobs USING(id) {successful}
             GROUP BY project,task,command_key,command_label ORDER BY project,task,command_key,command_label""", params)
         history = con.execute(f"""SELECT m.id,project,task,mode,cwd,command_key,command_label,cpu_source,
-            requested AS requested_cpu,CASE WHEN started IS NOT NULL THEN slots END AS reserved_cpu,
+            requested AS requested_cpu,CASE WHEN started IS NOT NULL THEN cpu END AS reserved_cpu,
             state,finished,COALESCE(started,finished)-submitted AS queue_seconds,
             finished-started AS worker_seconds,input_bytes,result_bytes,
             cpu_seconds,elapsed,ROUND(100.0*cpu_seconds/elapsed,1) AS measured_cpu
@@ -703,12 +937,10 @@ def worker(action, arg):
         if current == "queued":
             collect_job(con, arg, {}, {})
         return
-    if action == "submit-exec":
+    if action == "submit-command":
         if not con.execute("SELECT 1 FROM host_policy WHERE id=1").fetchone():
             raise ValueError("worker is not configured")
         print(f"outload-ready {arg}", file=sys.stderr, flush=True)
-        action = "submit"
-    if action == "submit":
         accept(con, arg)
     wake(con)
     if action == "lookup":
@@ -716,16 +948,14 @@ def worker(action, arg):
         print(json.dumps(row["digest"] if row else None))
         return
     info = state(con, arg)
-    if action in {"submit", "status"}:
-        if action == "submit":
+    if action in {"submit-command", "status"}:
+        if action == "submit-command":
             info["ssh_connection"] = os.getenv("SSH_CONNECTION")
         measurement = con.execute("SELECT requested AS requested_cpu,cpu_source FROM measurements WHERE id=?",
                                   (arg,)).fetchone()
         if measurement:
             info.update(measurement)
-        info["reserved_cpu"] = info["slots"] if info["started"] is not None else None
-        info["cpu"] = info["slots"]
-        info["slots"] = (info["cpu"] + 99) // 100
+        info["reserved_cpu"] = info["cpu"] if info["started"] is not None else None
         print(json.dumps(info))
     elif action in {"ack", "release"}:
         if info["state"] not in TERMINAL:
@@ -743,8 +973,8 @@ def worker(action, arg):
         with (directory / "transfer.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             info = state(con, arg)
-            if info["state"] not in TERMINAL:
-                raise ValueError("job has not finished")
+            if info["state"] != "succeeded":
+                raise ValueError("only successful jobs publish outputs")
             if info["released"] is not None or info["result_purged"] is not None:
                 raise ValueError(f"job {arg} result archive was purged or released")
             with (directory / "result.zip").open("rb") as f:
@@ -768,15 +998,11 @@ def channel(host, remote, **kw):
     subprocess.run(ssh_command(host, remote), check=True, **kw)
 
 
-def worker_command(host, action, arg, *, legacy_ready=False):
+def worker_command(host, action, arg):
     if host == "local":
         return [sys.executable, SCRIPT, "_worker", action, arg]
-    interpreter = 'py=.outload/bin/python; if [ ! -x "$py" ]; then py=python3; fi; '
-    arguments = shlex.join([".outload/bin/outload", "_worker", action, arg])
-    # Root-level exec uses the original submit protocol on older installed workers.
-    if legacy_ready:
-        interpreter += f'test -r .outload/bin/outload || exit 1; echo "outload-ready {arg}" >&2; '
-    return ssh_command(host, interpreter + 'exec "$py" ' + arguments)
+    arguments = shlex.join([".outload/bin/python", ".outload/bin/outload", "_worker", action, arg])
+    return ssh_command(host, "exec " + arguments)
 
 
 def call(host, action, arg, **kw):
@@ -790,13 +1016,12 @@ def connection_from_reply(host, reply):
 
 def send_exec(host, jid, directory, receipt):
     started = time.monotonic()
-    legacy = host != "local" and receipt["cwd"] == "."
     marker = f"outload-ready {jid}\n".encode()
     ready = threading.Event()
     done = threading.Event()
     phase = directory / "send-state.json"
     try:
-        command = worker_command(host, "submit" if legacy else "submit-exec", jid, legacy_ready=legacy)
+        command = worker_command(host, "submit-command", jid)
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as proc:
             def diagnostics():
@@ -887,15 +1112,12 @@ def collect_client_job(d, options):
     return total
 
 
-def project_config(base, *, optional=False):
+def project_config(base):
     path = base / "outload.toml"
-    if path.exists() or path.is_symlink():
-        with path.open("rb") as f:
-            return tomllib.load(f)
-    path = base / "outload.json"
-    if optional and not path.exists() and not path.is_symlink():
+    if not path.exists():
         return {}
-    return read(path)
+    with path.open("rb") as file:
+        return tomllib.load(file)
 
 
 def check_destination(dest):
@@ -926,32 +1148,38 @@ def project_name(config, base, root, common):
     return config.get("project", {}).get("name", default)
 
 
+def environment_arguments(assignments, forwarded):
+    values = {}
+    for name in forwarded:
+        if name not in os.environ:
+            raise ValueError(f"environment variable is unset: {name}")
+        values[name] = os.environ[name]
+    for assignment in assignments:
+        name, sep, value = assignment.partition("=")
+        if not sep:
+            raise ValueError("--env requires NAME=VALUE")
+        values[name] = value
+    for name in values:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name.startswith("OUTLOAD_"):
+            raise ValueError(f"invalid or reserved environment variable: {name}")
+    return values
+
+
 def snapshot(args, d):
     start = time.monotonic()
     base = Path.cwd().resolve()
-    adhoc = args.action == "exec"
-    root, common = repository_context(base, require_git=adhoc)
+    root, common = repository_context(base, require_git=True)
     cwd = base.relative_to(root).as_posix()
-    if adhoc:
-        base = root
-        config = project_config(base, optional=True)
-        command = args.command
-        lane = args.lane
-        task_name = f"exec[{cwd}]: {command_label(command)}"[:200]
-        spec = dict(outputs=args.output, exclude=args.exclude)
-        if args.cpu is not None:
-            spec["cpu"] = args.cpu
-    else:
-        config = project_config(base)
-        task_name = args.task
-        spec = config["tasks"][task_name]
-        command = strings(spec["command"])
-        lane = spec.get("lane", task_name)
-    outputs = strings(spec.get("outputs", []))
-    if adhoc:
-        for name in outputs:
-            rel(name)
-    if args.action in {"exec", "run"} and args.dest and outputs:
+    base = root
+    config = project_config(base)
+    command = args.command
+    lane = args.lane
+    task_name = f"exec[{cwd}]: {command_label(command)}"[:200]
+    outputs = strings(args.output)
+    output_paths = {rel(name) for name in outputs}
+    if len(output_paths) != len(outputs) or any(not output_paths.isdisjoint(p.parents) for p in output_paths):
+        raise ValueError("output paths must be distinct and cannot overlap")
+    if args.dest and outputs:
         check_destination(Path(args.dest).absolute())
     if not command:
         raise ValueError("empty command")
@@ -960,37 +1188,57 @@ def snapshot(args, d):
     identity = json.dumps([os.uname().nodename, str(base), lane])
     project = config.get("project", {})
     key = json.dumps([os.uname().nodename, str(common), cwd, command])
-    explicit = "cpu" in spec or "slots" in spec
-    metadata = dict(mode="exec" if adhoc else "task", cwd=cwd if adhoc else ".",
+    explicit = args.cpu is not None
+    metadata = dict(mode="exec", cwd=cwd,
                     command_key=hashlib.sha256(key.encode()).hexdigest(), command_label=command_label(command),
                     cpu_explicit=explicit, lane_name=lane)
     task = dict(command=command, outputs=outputs,
-                cpu=positive(spec["cpu"]) if "cpu" in spec else 100 * positive(spec.get("slots", 1)),
+                cpu=positive(args.cpu) if explicit else 100,
                 project=project_name(config, base, root, common), task=task_name,
                 lane=hashlib.sha256(identity.encode()).hexdigest(), **metadata)
-    git_inputs = "inputs" not in spec
-    inputs = spec.get("inputs")
-    exclude = strings(project.get("exclude", [])) + strings(spec.get("exclude", []))
-    if git_inputs:
-        files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], cwd=base)
-        inputs = [os.fsdecode(f) for f in files.split(b"\0") if f and os.path.lexists(base / os.fsdecode(f))]
-        inputs = [name for name in inputs if not any(part in {"node_modules", "target", ".outload"}
-                  or part.startswith(".env") for part in Path(name).parts)]
-    if adhoc and args.dry_run:
-        files = []
-        pack(None, base, inputs, "src/", exclude, git_inputs=git_inputs, preview=files)
-        print(json.dumps(task | dict(dry_run=True, root=str(base), lane=lane, exclude=exclude, files=files,
-                                     file_count=len(files), total_bytes=sum((base / f).lstat().st_size for f in files))))
+    preserve = strings(project.get("preserve", [])) + args.preserve
+    for name in preserve:
+        if any(part in {".git", ".outload"} for part in rel(name).parts):
+            raise ValueError(f"reserved cache path: {name}")
+    task.update(preserve=preserve, require_login=args.require_login_session,
+                env=environment_arguments(args.env, args.pass_env))
+    exclude = strings(project.get("exclude", [])) + args.exclude
+    files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=base)
+    inputs = [os.fsdecode(f) for f in files.split(b"\0") if f and os.path.lexists(base / os.fsdecode(f))]
+    inputs = [name for name in inputs if not any(part in {"node_modules", "target", ".outload"}
+              or part.startswith(".env") for part in Path(name).parts)]
+    requested = {rel(name) for name in strings(project.get("include", [])) + args.include}
+    extra = sorted(str(path) for path in requested)
+    reserved = [".git", ".outload", ".env*", ".npmrc"]
+    for name in extra:
+        parts = rel(name).parts
+        if any(fnmatch.fnmatchcase(part, rule) for part in parts for rule in reserved):
+            raise ValueError(f"reserved input: {name}")
+    inputs = [name for name in inputs if not any(name == item or name.startswith(item + "/") for item in extra)]
+
+    def pack_inputs(z, preview=None):
+        pack(z, base, inputs, "src/", exclude, git_inputs=True, preview=preview)
+        seen = set()
+        for name in extra:
+            pack(z, base, [name], "src/", exclude, preview=preview, seen=seen, include_root=rel(name))
+
+
+    if args.dry_run:
+        preview = []
+        pack_inputs(None, preview)
+        print(json.dumps(task | dict(env=list(task["env"]), dry_run=True, root=str(base), lane=lane,
+                         exclude=exclude, files=preview, file_count=len(preview),
+                         total_bytes=sum((base / name).lstat().st_size for name in preview))))
         return
     with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("task.json", json.dumps(task))
-        pack(z, base, inputs, "src/", exclude, git_inputs=git_inputs)
+        pack_inputs(z)
     metadata.update(project=task["project"], task=task_name, requested_cpu=task["cpu"],
                     cpu_source="explicit" if explicit else "default")
-    save(d / "receipt.json", dict(host=args.host, has_outputs=bool(outputs), input_sha256=digest(d / "input.zip"),
+    save(d / "receipt.json", dict(host=args.host, has_outputs=bool(outputs), outputs=outputs, input_sha256=digest(d / "input.zip"),
                                   prepare_seconds=time.monotonic()-start, upload_bytes=(d / "input.zip").stat().st_size,
                                   **metadata))
-    if adhoc:
+    if args.action == "exec":
         print(f"outload: job {d.name} (host={args.host}, lane={lane}, cwd={cwd})", file=sys.stderr, flush=True)
     else:
         print(d.name, flush=True)
@@ -1022,8 +1270,8 @@ def probe_interface(connection):
     return match[1] if route.returncode == 0 and match else None
 
 
-def show_probe(host):
-    info = json.loads(call(host, "probe", "", stdout=subprocess.PIPE).stdout)
+def show_probe(host, profile):
+    info = json.loads(call(host, "probe", profile or "", stdout=subprocess.PIPE).stdout)
     connection = info.get("ssh_connection") if host != "local" else None
     print(json.dumps(info | dict(host=host, ssh_connection=connection, interface=probe_interface(connection))))
 
@@ -1033,25 +1281,14 @@ def show_stats(args):
     if args.project or args.task:
         base = Path.cwd().resolve()
         root, common = repository_context(base)
-        config_base = root
-        if args.task:
-            for directory in (base, *base.parents):
-                if any((directory / f).is_file() for f in ("outload.toml", "outload.json")):
-                    config_base = directory
-                    break
-                if directory == root:
-                    break
-        query["project"] = project_name(project_config(config_base, optional=True), config_base, root, common)
+        query["project"] = project_name(project_config(root), root, root, common)
     if args.task:
         query["task"] = args.task
     if args.limit is not None:
         if args.limit < 1 or args.limit > 2**63 - 1:
             raise ValueError("--limit must be a positive 64-bit integer")
         query["limit"] = args.limit
-    if args.task and args.limit is None:
-        query = [query["project"], args.task]
-    action = "stats-filter" if isinstance(query, dict) and query else "stats"
-    result = json.loads(call(args.host, action, json.dumps(query) if query else "", stdout=subprocess.PIPE).stdout)
+    result = json.loads(call(args.host, "stats", json.dumps(query), stdout=subprocess.PIPE).stdout)
     for row in result["recent"]:
         directory = clientdir(row["id"])
         receipt = directory / "receipt.json"
@@ -1096,21 +1333,19 @@ def client(args):
     if args.action == "register":
         save(default, args.host)
         return
-    if args.action in {"submit", "run", "exec", "stats", "probe"}:
-        if args.action in {"submit", "run", "exec"} and os.environ.get("OUTLOAD_EXECUTING") == "1":
+    if args.action in {"submit", "exec", "stats", "probe"}:
+        if args.action in {"submit", "exec"} and os.environ.get("OUTLOAD_EXECUTING") == "1":
             raise ValueError("recursive offload from a worker task")
         args.host = args.host or (read(default) if default.exists() else None)
         if not args.host:
             raise ValueError("NOT submitted; register a default worker or pass --host" if args.action == "exec"
                              else "register a default worker or pass --host")
     if args.action == "probe":
-        return show_probe(args.host)
+        return show_probe(args.host, args.notary_profile)
     if args.action == "stats":
         return show_stats(args)
     if args.action == "setup":
         capacity = args.cpu_budget
-        if args.capacity is not None:
-            capacity = 100 * positive(args.capacity)
         if capacity is not None:
             positive(capacity)
         if min(args.min_free_gib, args.max_load) < 0:
@@ -1135,7 +1370,7 @@ def client(args):
                       max_load=args.max_load, pause_on_memory_pressure=args.pause_on_memory_pressure)
         call(args.host, "setup", json.dumps(policy))
         return
-    new = args.action in {"submit", "run", "exec"}
+    new = args.action in {"submit", "exec"}
     jid = uuid.uuid4().hex if new else args.job
     d = clientdir(jid)
     if new:
@@ -1157,6 +1392,11 @@ def client(args):
     return client_job(args, jid, d)
 
 
+def delivery(jid, receipt, destination):
+    outputs = [str(Path(destination).absolute() / name) for name in receipt["outputs"]] if destination else []
+    return {"job": jid, "outputs": outputs}
+
+
 def receive_files(host, jid, d, destination, *, temporary=False):
     dest = Path(destination).absolute()
     check_destination(dest)
@@ -1169,7 +1409,11 @@ def receive_files(host, jid, d, destination, *, temporary=False):
         stage = Path(tmp) / "files"
         stage.mkdir()
         with zipfile.ZipFile(archive) as z:
-            unpack(z, stage)
+            validate_result(z, read(d / "receipt.json")["outputs"])
+            if sys.platform != "darwin":
+                unpack(z, stage)
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/ditto", "-x", "-k", archive, stage], check=True)
         if temporary:
             identity = stage.stat()
             save(d / "temporary-artifacts.json", {
@@ -1188,7 +1432,7 @@ def confirm_delivery(host, jid, release, *, required=False):
     except subprocess.CalledProcessError:
         print(f"outload: files are published; worker did not confirm {action}.", file=sys.stderr)
         if release:
-            print(f"Retry cleanup with outload release {jid}. For an older worker, run setup first.", file=sys.stderr)
+            print(f"Retry cleanup with outload release {jid}. Use the saved job ID.", file=sys.stderr)
         if required:
             raise
 
@@ -1196,7 +1440,7 @@ def confirm_delivery(host, jid, release, *, required=False):
 def client_job(args, jid, d):
     receipt = read(d / "receipt.json")
     host = receipt["host"]
-    if args.action in {"submit", "resume", "run", "exec"}:
+    if args.action in {"submit", "resume", "exec"}:
         if args.action == "resume":
             with tempfile.TemporaryFile() as f:
                 call(host, "lookup", jid, stdout=f)
@@ -1212,49 +1456,30 @@ def client_job(args, jid, d):
                 return
         if not (d / "input.zip").exists():
             raise ValueError(f"job {jid} input archive is unavailable after cleanup; submit a new job")
-        if receipt.get("mode") == "exec":
-            send_exec(host, jid, d, receipt)
-        else:
-            started = time.monotonic()
-            with (d / "input.zip").open("rb") as src:
-                reply = call(host, "submit", jid, stdin=src, stdout=subprocess.PIPE).stdout
-            save(d / "transfer.json", dict(upload_seconds=time.monotonic() - started,
-                                                ssh_connection=connection_from_reply(host, reply)))
+        send_exec(host, jid, d, receipt)
         (d / "input.zip").unlink(missing_ok=True)
-        if args.action in {"run", "exec"}:
-            adhoc = args.action == "exec"
+        if args.action == "exec":
             destination = args.dest or str(d / "artifacts")
             collect_outputs = receipt["has_outputs"]
             step = "wait"
             try:
-                if adhoc:
-                    info = poll_job(host, jid, wait=True)
-                    code = job_exit_code(info)
-                    collect_outputs = info["state"] in {"succeeded", "failed"}
-                else:
-                    code = client_job(argparse.Namespace(action="wait"), jid, d)
-                    collect_outputs = code != 130
+                info = poll_job(host, jid, wait=True)
+                code = job_exit_code(info)
+                collect_outputs = info["state"] == "succeeded"
                 step = "logs"
-                call(host, "logs", jid)
+                call(host, "logs", jid, stdout=sys.stderr if args.json else sys.stdout)
                 if receipt["has_outputs"] and collect_outputs:
                     step = "receive"
-                    try:
-                        receive_files(host, jid, d, destination, temporary=args.dest is None)
-                    except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
-                        if not code or adhoc:
-                            raise
-                        print(f"Could not receive artifacts for {jid}: {error}", file=sys.stderr)
-                        return code
+                    receive_files(host, jid, d, destination, temporary=args.dest is None)
                     retention = " (temporary, kept for 3d)" if args.dest is None else ""
                     print(f"Artifacts: {destination}{retention}", file=sys.stderr)
                     step = "release" if not args.keep else "status"
                     confirm_delivery(host, jid, release=not args.keep)
-                if adhoc:
-                    print(f"outload: job {jid} finished (exit={code})", file=sys.stderr)
+                if args.json:
+                    print(json.dumps(delivery(jid, receipt, destination if collect_outputs and receipt["has_outputs"] else None) | {"code": code}))
+                print(f"outload: job {jid} finished (exit={code})", file=sys.stderr)
                 return code
             except (OSError, ValueError, KeyboardInterrupt, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
-                if not adhoc:
-                    raise
                 commands = [f"outload {step} {jid}"]
                 if step == "wait":
                     commands.append(f"outload logs {jid}")
@@ -1264,6 +1489,8 @@ def client_job(args, jid, d):
                         receive.append(str(Path(args.dest).absolute()))
                     if not args.keep:
                         receive.append("--release")
+                    if args.json:
+                        receive.append("--json")
                     if step == "receive":
                         commands.clear()
                     commands.append(shlex.join(receive))
@@ -1279,6 +1506,8 @@ def client_job(args, jid, d):
     elif args.action == "receive":
         destination = args.dest or str(d / "artifacts")
         receive_files(host, jid, d, destination, temporary=args.dest is None)
+        if args.json:
+            print(json.dumps(delivery(jid, receipt, destination)))
         if args.dest is None:
             print(f"Artifacts: {destination} (temporary, kept for 3d)", file=sys.stderr)
         confirm_delivery(host, jid, args.release, required=args.release)
@@ -1318,13 +1547,11 @@ def job_exit_code(info):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=
         "Use exec -- COMMAND for a full test or build in any Git worktree. Keep quick checks local. "
-        "Use run TASK for a repository-defined workflow. See outload exec --help for examples.")
+        "Use submit for asynchronous execution. See outload exec --help for artifact delivery and recovery.")
     commands = parser.add_subparsers(dest="action", required=True)
     setup = commands.add_parser("setup", help="install the worker and set its shared capacity")
     setup.add_argument("host")
-    budget = setup.add_mutually_exclusive_group()
-    budget.add_argument("--cpu-budget", type=int)
-    budget.add_argument("--capacity", type=int, help="legacy whole-core capacity")
+    setup.add_argument("--cpu-budget", type=int)
     setup.add_argument("--min-free-gib", type=int, default=0)
     setup.add_argument("--max-load", type=int, default=0)
     setup.add_argument("--pause-on-memory-pressure", action=argparse.BooleanOptionalAction)
@@ -1332,7 +1559,7 @@ def main():
     setup.add_argument("--received-ttl", type=duration, default=DAY)
     setup.add_argument("--unreceived-ttl", type=duration, default=3 * DAY)
     setup.add_argument("--workspace-ttl", type=duration, default=14 * DAY)
-    setup.add_argument("--cache-ttl", type=duration, default=0)
+    setup.add_argument("--cache-ttl", type=duration, default=14 * DAY)
     gc = commands.add_parser("gc", help="collect expired jobs and caches")
     gc.add_argument("--host")
     gc.add_argument("--older-than", type=duration)
@@ -1350,8 +1577,10 @@ def main():
     stats.add_argument("--limit", type=int, help="number of recent jobs (default 100); summary uses all matches")
     probe = commands.add_parser("probe", help="inspect the current SSH connection, interface and worker CPU budget")
     probe.add_argument("--host")
-    execute = commands.add_parser("exec", help="run a command in any Git worktree",
-        formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""Examples:
+    probe.add_argument("--notary-profile", help="check a named worker Keychain profile using notarytool history")
+    for action in ("exec", "submit"):
+        execute = commands.add_parser(action, help="run a command in any Git worktree",
+            formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""Examples:
   outload exec -- cargo test --workspace
   outload exec --output reports --dest ./test-result -- make coverage
   outload exec --dry-run -- make build
@@ -1360,37 +1589,42 @@ Inputs include tracked and nonignored untracked files across the Git worktree.
 .env*, target, node_modules, .git and .outload are automatically omitted.
 The root config's project.exclude applies everywhere. Run in the caller's
 relative directory, with a shared cache and serial execution per worktree/lane.
-Use noninteractive commands with worker-installed tools. Keep local signing
-and Keychain operations on the client. Combined stdout + stderr is printed
+Use a worker with the required tools. On macOS a logged-in user session is
+used automatically. Install or launch received apps on the requested Mac. Combined stdout + stderr is printed
 after completion. Job IDs, artifact paths and recovery advice go to stderr.
-Follow recovery advice; an exit code alone cannot establish non-submission.""")
-    execute.add_argument("--host", help="worker SSH alias (default: registered worker)")
-    execute.add_argument("--cpu", type=int, help="override automatic CPU request (100 = one core); otherwise use recent successful runs, initially 100")
-    execute.add_argument("--lane", default="default", help="worker workspace name (default: default)")
-    execute.add_argument("--output", default=[], action="append", metavar="PATH", help="return a caller-relative path (repeatable)")
-    execute.add_argument("--dest", help="publish outputs to a new directory under an existing parent (default: temporary, 3d)")
-    execute.add_argument("--keep", action="store_true", help="keep worker results available after delivery")
-    execute.add_argument("--exclude", default=[], action="append", metavar="PATTERN", help="exclude a Git-root-relative pattern (repeatable)")
-    execute.add_argument("--dry-run", action="store_true", help="preview inputs offline; an implicit CPU value of 100 is the fallback before worker lookup")
-    execute.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
-    for name in ("run", "submit"):
-        sub = commands.add_parser(name, help=f"{name} a repository-defined task")
-        sub.add_argument("task", help="task name from outload.toml or outload.json")
-        sub.add_argument("--host")
-        if name == "run":
-            sub.add_argument("--dest")
-            sub.add_argument("--keep", action="store_true")
+Use --json for delivered absolute output paths; use receive ID --json to recover.
+After uncertain acceptance use resume ID. Never repeat the command blindly; an exit code alone cannot establish non-submission.""")
+        execute.add_argument("--host", help="worker SSH alias (default: registered worker)")
+        execute.add_argument("--cpu", type=int, help="override automatic CPU request (100 = one core); otherwise use recent successful runs, initially 100")
+        execute.add_argument("--lane", default="default", help="worker workspace name (default: default)")
+        execute.add_argument("--output", default=[], action="append", metavar="PATH", help="return a caller-relative path (repeatable)")
+        execute.add_argument("--dest", help="publish outputs to a new directory under an existing parent (default: temporary, 3d)")
+        execute.add_argument("--keep", action="store_true", help="keep worker results available after delivery")
+        execute.add_argument("--exclude", default=[], action="append", metavar="PATTERN", help="exclude a Git-root-relative pattern (repeatable)")
+        execute.add_argument("--dry-run", action="store_true", help="preview inputs offline; an implicit CPU value of 100 is the fallback before worker lookup")
+        execute.add_argument("--include", default=[], action="append", help="include a specific Git-root-relative input, even if ignored")
+        execute.add_argument("--preserve", default=[], action="append", help="retain a Git-root-relative build cache between jobs")
+        execute.add_argument("--env", default=[], action="append", metavar="KEY=VALUE", help="set a non-secret worker variable")
+        execute.add_argument("--pass-env", default=[], action="append", metavar="KEY", help="forward a named non-secret variable")
+        execute.add_argument("--require-login-session", action="store_true", help="fail if a login session is unavailable at execution")
+        execute.add_argument("--json", action="store_true", help="emit completion and absolute output paths as JSON (exec)")
+        execute.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
     for name in ("resume", "status", "wait", "logs", "receive", "release", "cancel"):
         sub = commands.add_parser(name, help=f"{name} a previously submitted job")
         sub.add_argument("job", help="original job ID")
         if name == "receive":
             sub.add_argument("dest", nargs="?", help="new permanent directory (default: temporary, 3d)")
+            sub.add_argument("--json", action="store_true", help="print the job and absolute output paths")
             sub.add_argument("--release", action="store_true")
     if sys.version_info < (3, 11):
         raise ValueError("outload requires Python 3.11 or newer")
     os.umask(0o077)
     if sys.argv[1:2] in (["_worker"], ["_schedule"], ["_run"], ["_trash"]):
         ROOT.mkdir(exist_ok=True, parents=True)
+    if sys.argv[1:2] == ["_capabilities"]:
+        return capabilities(Path(sys.argv[2]), sys.argv[3])
+    if sys.argv[1:2] == ["_session"]:
+        return session_command(Path(sys.argv[2]))
     if sys.argv[1:2] == ["_worker"]:
         return worker(*sys.argv[2:])
     if sys.argv[1:2] == ["_schedule"]:
@@ -1408,13 +1642,17 @@ Follow recovery advice; an exit code alone cannot establish non-submission.""")
     if args.action == "gc" and (args.prune_workspaces or args.prune_cache):
         if args.older_than is None or args.client_only:
             parser.error("lane pruning requires --older-than and worker collection")
-    if args.action == "exec":
+    if args.action in {"exec", "submit"}:
+        if args.action == "submit" and args.command[:1] != ["--"]:
+            parser.error("submit requires -- COMMAND [ARG ...]")
         if args.command[:1] == ["--"]:
             args.command = args.command[1:]
         if not args.command or not args.command[0]:
-            execute.error("provide a command after --")
+            parser.error("provide a command after --")
         if args.dest and not args.output:
-            execute.error("--dest requires --output")
+            parser.error("--dest requires --output")
+        if args.action == "submit" and (args.dest or args.keep or args.json):
+            parser.error("submit returns a job ID; use receive for delivery options")
         if args.dry_run:
             return snapshot(args, None)
     ROOT.mkdir(exist_ok=True, parents=True)

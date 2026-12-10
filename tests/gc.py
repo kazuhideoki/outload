@@ -12,14 +12,14 @@ CLI = Path(__file__).resolve().parents[1] / "outload"
 
 
 def check_lane_retention(cmd, repo, home):
-    jid = cmd("submit", "build").stdout.strip()
+    jid = cmd("submit", "--output", "report", "--", "cp", "data", "report").stdout.strip()
     cmd("wait", jid)
     with sqlite3.connect(home / "queue.db") as con:
         lane, = con.execute("SELECT lane FROM jobs WHERE id=?", (jid,)).fetchone()
         old = time.time() - 15 * 86400
         con.execute("UPDATE jobs SET finished=? WHERE lane=?", (old, lane))
         policy = json.loads(con.execute("SELECT spec FROM host_policy").fetchone()[0])
-        assert policy["workspace_ttl"] == 14 * 86400 and policy["cache_ttl"] is None
+        assert policy["workspace_ttl"] == 14 * 86400 and policy["cache_ttl"] == 14 * 86400
         legacy = {key: value for key, value in policy.items() if key not in ("workspace_ttl", "cache_ttl")}
         con.execute("UPDATE host_policy SET spec=?", (json.dumps(legacy),))
 
@@ -59,7 +59,7 @@ if sys.argv[1:2] == ["_trash"]:
     sys.addaudithook(pause)
 """)
     cmd("receive", jid, repo / "first-result")
-    cmd("setup", "local", "--unreceived-ttl", "0", "--no-pause-on-memory-pressure")
+    cmd("setup", "local", "--unreceived-ttl", "0", "--cache-ttl", "0", "--no-pause-on-memory-pressure")
     (home / "worker-gc.lock").write_text("0")
     cmd("status", jid, extra={"PYTHONPATH": str(hook)})
     try:
@@ -74,7 +74,7 @@ if sys.argv[1:2] == ["_trash"]:
         assert counts["worker_cache_pruned"] == 2 and not cache.exists() and not orphan.exists()
         assert link.is_symlink()
         (repo / "data").write_bytes(b"new input")
-        cmd("run", "build", "--dest", repo / "regenerated")
+        cmd("exec", "--dest", repo / "regenerated", "--output", "report", "--", "cp", "data", "report")
         assert cache.is_dir() and (work / "report").exists()
         (home / "continue").touch()
         for _ in range(100):
@@ -125,52 +125,31 @@ def main():
         ssh = repo / "ssh"
         ssh.write_text("""#!/usr/bin/env python3
 import os, shlex, subprocess, sys
-args = shlex.split(sys.argv[-1].split('exec "$py" ')[-1])[1:]
+args = shlex.split(sys.argv[-1])[3:]
 code = subprocess.call([os.environ['CLI'], *args])
 sys.exit(255 if os.environ.get('DROP') == args[1] else code)
 """)
         ssh.chmod(0o700)
         shim = dict(PATH=str(repo) + os.pathsep + env["PATH"], CLI=str(CLI))
-        (repo / "outload.toml").write_text("""
-[tasks.build]
-command = ["cp", "data", "report"]
-inputs = ["data"]
-outputs = ["report"]
-[tasks.empty]
-command = ["true"]
-inputs = []
-[tasks.fail]
-command = ["sh", "-c", "echo diagnostics > report; exit 17"]
-inputs = []
-outputs = ["report"]
-[tasks.warm]
-lane = "waiting"
-command = ["true"]
-inputs = []
-[tasks.waiting]
-command = ["sleep", "30"]
-inputs = []
-[tasks.hold]
-command = ["sleep", "30"]
-inputs = []
-""")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        (repo / ".gitignore").write_text("*\n!data\n!.gitignore\n")
         (repo / "data").write_bytes(os.urandom(128 * 1024))
         cmd("setup", "local", "--cpu-budget", "100", "--no-pause-on-memory-pressure")
         cmd("register", "local")
         builds = []
         for _ in range(3):
-            jid = cmd("run", "build").stdout.splitlines()[0]
+            jid = json.loads(cmd("exec", "--json", "--output", "report", "--", "cp", "data", "report").stdout)["job"]
             builds.append(jid)
             assert not list((home / "jobs" / jid).glob("*.zip"))
             assert not (home / "client" / jid / "input.zip").exists()
         dest = repo / "explicit"
-        kept = cmd("run", "build", "--keep", "--dest", dest).stdout.splitlines()[0]
+        kept = json.loads(cmd("exec", "--json", "--keep", "--dest", dest, "--output", "report", "--", "cp", "data", "report").stdout)["job"]
         job = home / "jobs" / kept
         archive = job / "result.zip"
         assert archive.exists()
-        cmd("run", "warm")
-        hold = cmd("submit", "hold").stdout.strip()
-        queued = cmd("submit", "waiting").stdout.strip()
+        cmd("exec", "--lane", "waiting", "--", "true")
+        hold = cmd("submit", "--lane", "hold", "--", "sleep", "30").stdout.strip()
+        queued = cmd("submit", "--lane", "waiting", "--", "sleep", "30").stdout.strip()
         assert json.loads(cmd("status", hold).stdout)["state"] == "running"
         assert json.loads(cmd("status", queued).stdout)["state"] == "queued"
         cmd("gc", "--older-than", "0", "--worker-only", "--include-unreceived", "--dry-run")
@@ -192,23 +171,23 @@ inputs = []
         cmd("release", kept)
         assert "purged" in cmd("receive", kept, repo / "again", ok=False).stderr
         assert json.loads(cmd("resume", kept).stdout)["released"]
-        stats = json.loads(cmd("stats", "build", "--limit", "1").stdout)
+        stats = json.loads(cmd("stats", "exec[.]: cp data", "--limit", "1").stdout)
         assert stats["summary"][0]["samples"] == 4 and len(stats["recent"]) == 1
         row = stats["recent"][0]
         assert row["cpu_source"] == "auto"
-        assert row["id"] == kept and row["mode"] == "task" and len(row["command_key"]) == 64
+        assert row["id"] == kept and row["mode"] == "exec" and len(row["command_key"]) == 64
         assert row["input_bytes"] > 0 and row["result_bytes"] == row["download_bytes"] > 0
         assert all(row[key] >= 0 for key in ("prepare_seconds", "upload_seconds", "queue_seconds",
                                              "elapsed", "worker_seconds", "download_seconds"))
 
         cmd("cancel", queued)
-        cancelled = json.loads(cmd("stats", "waiting").stdout)["recent"][0]
+        cancelled = json.loads(cmd("stats", "exec[.]: sleep 30").stdout)["recent"][0]
         assert cancelled["reserved_cpu"] is None and cancelled["queue_seconds"] >= 0
         cmd("cancel", hold)
         assert cmd("wait", hold, ok=False).returncode == 130
         assert not (home / "jobs" / queued / "input.zip").exists()
 
-        lost = cmd("submit", "build", "--host", "shim", extra=shim | {"DROP": "submit"}, ok=False)
+        lost = cmd("submit", "--host", "shim", "--output", "report", "--", "cp", "data", "report", extra=shim | {"DROP": "submit-command"}, ok=False)
         jid = lost.stdout.strip()
         client = home / "client" / jid
         assert lost.returncode and (client / "input.zip").exists()
@@ -245,7 +224,7 @@ inputs = []
         assert all(not (home / "client" / jid / "artifacts").exists() for jid in builds)
         assert (dest / "report").read_bytes() == (repo / "data").read_bytes()
 
-        jid = cmd("submit", "build").stdout.strip()
+        jid = cmd("submit", "--output", "report", "--", "cp", "data", "report").stdout.strip()
         cmd("wait", jid)
         with sqlite3.connect(home / "queue.db") as con:
             con.execute("UPDATE jobs SET finished=? WHERE id=?", (old, jid))
@@ -260,7 +239,7 @@ inputs = []
         assert not archive.exists()
         cmd("setup", "local", "--received-ttl", "0", "--unreceived-ttl", "0",
             "--no-pause-on-memory-pressure")
-        jid = cmd("submit", "build").stdout.strip()
+        jid = cmd("submit", "--output", "report", "--", "cp", "data", "report").stdout.strip()
         cmd("wait", jid)
         archive = home / "jobs" / jid / "result.zip"
         with sqlite3.connect(home / "queue.db") as con:
@@ -270,53 +249,23 @@ inputs = []
         cmd("gc", "--worker-only", "--older-than", "0", "--include-unreceived")
         assert not archive.exists()
 
-        # Migrate a v1 database and retain its old job without inferring receipt.
-        legacy = repo / "legacy"
-        legacy_job = legacy / "jobs" / jid
-        legacy_job.mkdir(parents=True)
-        old_result = legacy_job / "result.zip"
-        old_result.write_bytes(b"old")
-        with sqlite3.connect(legacy / "queue.db") as con:
-            con.execute("PRAGMA user_version=1")
-            con.execute("""CREATE TABLE jobs(id TEXT PRIMARY KEY, digest TEXT, lane TEXT,
-                        slots INTEGER, state TEXT, submitted REAL, started REAL, finished REAL, code INTEGER)""")
-            con.execute("INSERT INTO jobs VALUES(?,?,?,100,'succeeded',?,?,?,0)", (jid, "d", "lane", old, old, old))
-        legacy_env = {"OUTLOAD_HOME": str(legacy)}
-        cmd("setup", "local", "--no-pause-on-memory-pressure", extra=legacy_env)
-        cmd("stats", "--host", "local", extra=legacy_env)
-        # Labels from older submitters may differ even when the exact key is unknown.
-        with sqlite3.connect(legacy / "queue.db") as con:
-            for n, label in enumerate((None, "make first", "make second")):
-                legacy_id = f"{n:032x}"
-                con.execute("INSERT INTO jobs(id,state) VALUES(?, 'succeeded')", (legacy_id,))
-                con.execute("""INSERT INTO measurements(id,project,task,command_label,elapsed,cpu_seconds)
-                               VALUES(?, 'legacy', 'build', ?, 1, 1)""", (legacy_id, label))
-        summary = json.loads(cmd("stats", "--host", "local", extra=legacy_env).stdout)["summary"]
-        assert [row["command_label"] for row in summary] == [None, "make first", "make second"]
-        for side in ("client", "worker"):
-            (legacy / f"{side}-gc.lock").write_text("0")
-        cmd("probe", "--host", "local", extra=legacy_env)
-        assert all((legacy / f"{side}-gc.lock").read_text() == "0" for side in ("client", "worker"))
-        assert old_result.exists()
-        cmd("gc", "--host", "local", "--worker-only", extra=legacy_env)
-        assert not old_result.exists()
         assert cmd("gc", "--older-than", "3", ok=False).returncode == 2
-        empty = cmd("run", "empty").stdout.splitlines()[0]
+        empty = json.loads(cmd("exec", "--json", "--", "true").stdout)["job"]
         assert not list((home / "jobs" / empty).glob("*.zip"))
-        failed = cmd("run", "fail", "--host", "shim", extra=shim, ok=False)
-        jid = failed.stdout.splitlines()[0]
+        failed = cmd("exec", "--json", "--host", "shim", "--output", "report", "--", "sh", "-c", "echo diagnostics > report; exit 17", extra=shim, ok=False)
+        jid = json.loads(failed.stdout)["job"]
         assert failed.returncode == 17
-        assert (home / "client" / jid / "artifacts/report").read_text().strip() == "diagnostics"
+        assert not (home / "client" / jid / "artifacts").exists()
         assert not (home / "jobs" / jid / "result.zip").exists()
-        success = cmd("run", "build", "--host", "shim", extra=shim | {"DROP": "release"})
+        success = cmd("exec", "--host", "shim", "--output", "report", "--", "cp", "data", "report", extra=shim | {"DROP": "release"})
         assert "Retry cleanup" in success.stderr
 
         # One unreadable record must not prevent collection of independent jobs.
-        good = cmd("run", "build", "--keep").stdout.splitlines()[0]
+        good = json.loads(cmd("exec", "--json", "--keep", "--output", "report", "--", "cp", "data", "report").stdout)["job"]
         bad = home / "client" / empty
         (bad / "artifacts").mkdir()
         (bad / "temporary-artifacts.json").write_text("broken")
-        missing = cmd("submit", "build").stdout.strip()
+        missing = cmd("submit", "--output", "report", "--", "cp", "data", "report").stdout.strip()
         cmd("wait", missing)
         (home / "jobs" / missing).rename(repo / "missing-job")
         partial = cmd("gc", "--older-than", "0", "--include-unreceived", ok=False)

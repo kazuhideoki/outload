@@ -14,7 +14,9 @@ CLI = Path(__file__).resolve().parents[1] / "outload"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="local")
-    host = parser.parse_args().host
+    parser.add_argument("--configured", action="store_true", help="reuse worker policy; needs at least 300 CPU")
+    options = parser.parse_args()
+    host = options.host
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         env = dict(os.environ, OUTLOAD_HOME=str(root / "state"))
@@ -26,7 +28,8 @@ def main():
         def status(jid):
             return json.loads(cmd("status", jid).stdout)
 
-        cmd("setup", host, "--capacity", "3")
+        if not options.configured:
+            cmd("setup", host, "--cpu-budget", "300")
         for name in ("first", "second"):
             repo = root / name
             repo.mkdir()
@@ -39,15 +42,12 @@ def main():
                       "p.touch(exist_ok=False); time.sleep(float(sys.argv[1])); "
                       "Path('result').write_text(Path('input').read_text()); "
                       "print('finished'); sys.exit(int(sys.argv[2]))")
-            tasks = {}
-            for task, slots, seconds, exit_code in (("heavy", 2, 6, 0), ("light", 1, 1, 0),
-                                                     ("fail", 1, 0, 7)):
-                tasks[task] = dict(command=["python3", "-c", script, str(seconds), str(exit_code)],
-                                   inputs=["input"], outputs=["result"], slots=slots)
-            (repo / "outload.json").write_text(json.dumps(dict(tasks=tasks)))
+            (repo / "job.py").write_text(script)
 
         def submit(task, repo):
-            return cmd("submit", task, "--host", host, repo=root / repo).stdout.strip()
+            cpu, seconds, code = {"heavy": (200, 6, 0), "light": (100, 2, 0), "fail": (100, 0, 7)}[task]
+            return cmd("submit", "--cpu", str(cpu), "--host", host, "--output", "result", "--",
+                       "python3", "job.py", str(seconds), str(code), repo=root / repo).stdout.strip()
 
         with concurrent.futures.ThreadPoolExecutor() as pool:
             heavy_future = pool.submit(submit, "heavy", "first")
@@ -60,7 +60,9 @@ def main():
             cmd("wait", jid)
         a, b, c = map(status, (heavy, light, next_job))
         assert max(a["started"], b["started"]) < min(a["finished"], b["finished"])
-        assert c["started"] >= a["finished"]
+        assert c["started"] >= b["finished"]
+        if not options.configured:
+            assert c["started"] >= a["finished"]
         cmd("receive", next_job, "result-one")
         cmd("resume", next_job)
         cmd("receive", next_job, "result-two")
@@ -71,7 +73,7 @@ def main():
         failure = submit("fail", "first")
         assert cmd("wait", failure, check=False).returncode == 7
         assert "finished" in cmd("logs", failure).stdout
-        cmd("receive", failure, "failed-output")
+        assert cmd("receive", failure, "failed-output", check=False).returncode
         # Two one-slot jobs using the same persistent cache must serialize.
         lane_jobs = [submit("light", "first") for _ in range(2)]
         for jid in lane_jobs:
@@ -92,7 +94,7 @@ exit 255
 """)
             shim.chmod(0o700)
             fault = dict(PATH=str(fake_bin) + os.pathsep + env["PATH"], REAL_SSH=shutil.which("ssh"))
-            lost = cmd("submit", "light", "--host", host, repo=root / "first", check=False,
+            lost = cmd("submit", "--host", host, "--output", "result", "--", "python3", "job.py", "1", "0", repo=root / "first", check=False,
                        extra_env=fault | {"OUTLOAD_TEST_FAULT": "ack"})
             assert lost.returncode != 0
             jid = lost.stdout.strip()
@@ -108,7 +110,7 @@ exit 255
 
         print(json.dumps({k: status(next_job)[k] for k in
                           ("prepare_seconds", "upload_bytes", "upload_seconds", "receipt")}))
-        print("PASS: concurrent repositories, shared slots, frozen inputs, retry, repeat receipt, failure logs")
+        print("PASS: concurrent repositories, shared CPU budget, frozen inputs, retry, repeat receipt, failure logs")
 
 
 if __name__ == "__main__":

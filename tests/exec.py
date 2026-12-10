@@ -39,7 +39,7 @@ def main():
         def job(result):
             return re.search(r"outload: job ([a-f0-9]{32})", result.stderr)[1]
 
-        for args in [("--help",), ("exec", "--help"), ("run", "--help")]:
+        for args in [("--help",), ("exec", "--help"), ("submit", "--help")]:
             run(*args)
         run("exec", "--", code=2)
         run("exec", "--dest", "out", "--", "true", code=2)
@@ -91,14 +91,13 @@ def main():
         failed = run("exec", "--output", "report", "--dest", "delivered", "--keep", "--",
                      "python3", "-c", script, "--", "", code=7)
         assert sorted(failed.stdout.splitlines()) == ["['--', '']", "remote stderr"]
-        assert (sub / "delivered/report").read_text() == "first"
+        assert not (sub / "delivered").exists()
         jid = job(failed)
         row = json.loads(run("stats", "--project", "--limit", "1").stdout)["recent"][0]
         assert row["id"] == jid and row["cpu_source"] == "default" and row["command_label"] == "python3"
         assert row["cwd"] == "frontend" and row["mode"] == "exec" and row["ready_seconds"] >= 0
         assert script not in json.dumps(row) and script not in (state / "client" / jid / "receipt.json").read_text()
-        run("receive", jid, "again")
-        assert (sub / "again/report").read_text() == "first"
+        run("receive", jid, "again", code=1)
 
         for argument in ("first", "second"):
             run("exec", "--", "echo", "--", argument)
@@ -120,20 +119,34 @@ def main():
         assert any(max(b["started"], r["started"]) < min(b["finished"], r["finished"]) for r in (a, c))
 
         (first / "private").touch()
-        (first / "outload.toml").write_text('[project]\nexclude=["private"]\n[tasks.check]\n'
-                                           'command=["test","!","-e","private"]\n')
-        run("run", "check", cwd=first)
+        (first / "outload.toml").write_text('[project]\nexclude=["private"]\n')
+        run("exec", "--", "test", "!", "-e", "private", cwd=first)
         nested = sub / "nested"
         nested.mkdir()
         preview = json.loads(run("exec", "--dry-run", "--exclude", "lockfile", "--", "true", cwd=nested).stdout)
         assert "private" not in preview["files"] and "lockfile" not in preview["files"]
         run("exec", "--", "test", "!", "-e", "../../private", cwd=nested)
-        (sub / "outload.toml").write_text('[project]\nname="nested-project"\n'
-                                         '[tasks.simple]\ncommand=["true"]\n')
-        run("run", "simple", cwd=sub)
-        summary = json.loads(run("stats", "simple", cwd=nested).stdout)["summary"]
-        assert len(summary) == 1 and summary[0]["project"] == "nested-project"
-        assert summary[0]["mean_elapsed"] > 0
+        (first / ".gitignore").write_text(".work/\n")
+        (first / ".work").mkdir()
+        metadata = first / ".work/build-info"
+        metadata.write_text("prepared")
+        (first / "outload.toml").write_text(
+            '[project]\nexclude=[".work"]\ninclude=[".work/build-info"]\npreserve=[".work/cache"]\n')
+        cmd = ("sh", "-c", 'test "$CONFIG" = stg && test "$(cat .work/build-info)" = prepared && '
+               'mkdir -p .work/cache && touch .work/cache/warm && cp .work/build-info .work/cache/out')
+        opts = ("exec", "--json", "--output", ".work/cache/out")
+        seeded = first / ".work/cache/input"
+        seeded.parent.mkdir()
+        seeded.write_text("seed")
+        include = ("--include", ".work", "--exclude", ".work/cache", "--include", ".work/cache/input")
+        preview = json.loads(run("exec", "--dry-run", *include, "--", "true", cwd=first).stdout)
+        assert preview["files"].count(".work/cache/input") == 1
+        response = json.loads(run(*opts, "--env", "CONFIG=stg", "--", *cmd, cwd=first).stdout)
+        assert Path(response["outputs"][0]).read_text() == "prepared"
+        run(*opts, *include, "--", "sh", "-c", "test -e .work/cache/input && test -e .work/cache/warm && test ! -e .work/cache/out && exit 7",
+            cwd=first, code=7)
+        run(*opts, "--", "true", cwd=first, code=1)
+        run("exec", "--dry-run", "--include", ".env.test", "--", "true", cwd=first, code=1)
         if host == "local":
             shared_budget(root, state, first, second, run)
             transport(root, sub, run, job)
@@ -151,21 +164,19 @@ def shared_budget(root, state, first, second, run):
             "    if Path(sys.argv[1]).exists(): break\n"
             "    time.sleep(0.05)\n"
             "else: raise TimeoutError('budget test gate')\n")
-        with (repo / "outload.toml").open("a") as config:
-            config.write('\n[tasks.budget]\ncommand=' + json.dumps(["python3", "budget.py", str(gate)]) + '\n')
-    warm = run("submit", "budget", cwd=first).stdout.strip()
+    warm = run("submit", "--", "python3", "budget.py", str(gate), cwd=first).stdout.strip()
     run("wait", warm)
     with sqlite3.connect(state / "queue.db") as con:
         con.execute("UPDATE measurements SET cpu_seconds=2.5*elapsed WHERE id=?", (warm,))
     gate.unlink()
     try:
-        heavy = run("submit", "budget", cwd=first).stdout.strip()
+        heavy = run("submit", "--", "python3", "budget.py", str(gate), cwd=first).stdout.strip()
         deadline = time.monotonic() + 10
         heavy_status = json.loads(run("status", heavy).stdout)
         while heavy_status["state"] == "queued" and time.monotonic() < deadline:
             time.sleep(0.05)
             heavy_status = json.loads(run("status", heavy).stdout)
-        other = run("submit", "budget", cwd=second).stdout.strip()
+        other = run("submit", "--", "python3", "budget.py", str(gate), cwd=second).stdout.strip()
         # A later job in a separate lane fits the remaining 50 units. Its completion
         # proves dispatch considered the earlier 100-unit job while the gate was closed.
         run("exec", "--cpu", "50", "--lane", "budget-witness", "--", "true", cwd=second)
@@ -187,6 +198,7 @@ def transport(root, sub, run, job):
     install = remote / ".outload/bin"
     install.mkdir(parents=True)
     shutil.copy2(CLI, install / "outload")
+    (install / "python").symlink_to(__import__("sys").executable)
     fake = root / "bin"
     fake.mkdir()
     ssh = fake / "ssh"
@@ -197,7 +209,7 @@ export OUTLOAD_HOME="$TEST_REMOTE/.outload"
 export SSH_CONNECTION="127.0.0.1 12345 127.0.0.1 22"
 case "$TEST_FAULT:$remote_command" in
     unknown:*_worker\ lookup*) echo null; exit 0 ;;
-    offline:*|old:*submit-exec*) exit 255 ;;
+    offline:*|old:*submit-command*) exit 255 ;;
     ack:*_worker\ submit*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
     wait:*_worker\ status*|logs:*_worker\ logs*|release:*_worker\ release*) exit 255 ;;
     receive:*_worker\ result*) printf 'partial'; exit 255 ;;
@@ -207,7 +219,7 @@ exec /bin/sh -c "$remote_command"
     ssh.chmod(0o700)
     settings = dict(PATH=str(fake) + os.pathsep + os.environ["PATH"], TEST_REMOTE=str(remote))
     unconfigured = run("exec", "--host", "fake", "--", "true", cwd=sub.parent, extra=settings, code=1)
-    assert "MAY already be running" in unconfigured.stderr and "run setup" in unconfigured.stderr
+    assert "NOT submitted" in unconfigured.stderr and "worker is not configured" in unconfigured.stderr
     offline = run("exec", "--host", "fake", "--", "true", cwd=sub.parent,
                   extra=settings | {"TEST_FAULT": "offline"}, code=1)
     assert "NOT submitted" in offline.stderr
