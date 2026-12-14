@@ -16,6 +16,7 @@ import shlex
 import resource
 import shutil
 import signal
+import select
 import stat
 import sqlite3
 import statistics
@@ -853,6 +854,360 @@ def accept(con, jid):
                          path.stat().st_size))
 
 
+MIB = 1024 * 1024
+LIMITS = {"metered": (5, 30), "unknown": (30, 100)}
+PATH_CHECK = """
+import Network
+import Foundation
+let target = CommandLine.arguments[1]
+let discovery = NWPathMonitor()
+let queue = DispatchQueue(label: "outload.path")
+var scoped: NWPathMonitor?
+discovery.pathUpdateHandler = { path in
+    discovery.cancel()
+    guard let iface = path.availableInterfaces.first(where: { $0.name == target }) else { exit(1) }
+    let monitor = NWPathMonitor(requiredInterfaceType: iface.type)
+    scoped = monitor
+    monitor.pathUpdateHandler = { current in
+        let names = Set(current.availableInterfaces.filter { $0.type == iface.type }.map { $0.name })
+        guard current.status == .satisfied, current.usesInterfaceType(iface.type),
+              names == [target] else { exit(1) }
+        print(target, current.isExpensive || current.isConstrained ? "limited" : "normal")
+        exit(0)
+    }
+    monitor.start(queue: queue)
+}
+discovery.start(queue: queue)
+dispatchMain()
+"""
+
+
+def path_flags(interface):
+    if sys.platform != "darwin" or not interface or interface.startswith("utun"):
+        return ""
+    # Cache the executable only. Each observation uses a new path monitor.
+    cache = ROOT / "helpers"
+    version = hashlib.sha256(PATH_CHECK.encode()).hexdigest()[:16]
+    binary = cache / ("path-" + version)
+    try:
+        cache.mkdir(mode=0o700, exist_ok=True)
+        if not binary.exists():
+            with (cache / "build.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not binary.exists():
+                    with tempfile.TemporaryDirectory(dir=cache) as temp:
+                        source = Path(temp) / "main.swift"
+                        source.write_text(PATH_CHECK)
+                        output = Path(temp) / "path"
+                        subprocess.run(["/usr/bin/swiftc", source, "-o", output], check=True,
+                                       capture_output=True, timeout=12)
+                        output.replace(binary)
+        return inspect_text(binary, interface)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def inspect_text(*cmd, timeout=2):
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, check=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def direct_network(interface, address):
+    # Check the actual prefix, not just membership in an RFC1918 range.
+    config = inspect_text("/sbin/ifconfig", interface)
+    for ip, mask in re.findall(r"inet ([\d.]+) netmask (0x[\da-f]+)", config):
+        network = ipaddress.ip_network((ip, int(mask, 16).bit_count()), strict=False)
+        if address in network and network.is_private:
+            return str(network)
+    if address.version == 6 and address.is_link_local and "inet6 " in config:
+        return "fe80::/10"
+
+
+def route_info(host, connection):
+    if host == "local":
+        return dict(cost="local", interface=None, transport="local")
+    interface = probe_interface(connection)
+    result = dict(cost="unknown", interface=interface, transport="ssh")
+    if not connection:
+        return result
+    try:
+        address = ipaddress.ip_address(connection.split()[2].split("%")[0])
+    except (IndexError, ValueError):
+        return result
+    if address.is_loopback:
+        return result
+    if not interface:
+        return result
+    if interface.startswith("utun"):
+        physical = None
+        try:
+            data = json.loads(inspect_text("tailscale", "status", "--json"))
+            peer = next(p for p in data["Peer"].values() if str(address) in p["TailscaleIPs"])
+            current = peer.get("CurAddr")
+            result["transport"] = "tailscale"
+            result["direct"] = bool(current)
+            if current:
+                address = ipaddress.ip_address(current.rsplit(":", 1)[0].strip("[]"))
+                physical = probe_interface(f"127.0.0.1 0 {address} 0")
+        except (ValueError, KeyError, StopIteration, TypeError):
+            pass
+        if not physical:
+            match = re.search(r"interface:\s*(\S+)", inspect_text("/sbin/route", "-n", "get", "default"))
+            physical = match[1] if match else None
+        interface = result["underlay"] = physical
+    if interface and not interface.startswith("utun"):
+        hardware = inspect_text("/usr/sbin/networksetup", "-listallhardwareports")
+        ports = dict((device, port) for port, device in re.findall(r"Hardware Port: (.+)\nDevice: (\S+)", hardware))
+        result["medium"] = ports.get(interface)
+        if result["medium"] and (result["interface"] == interface or result.get("direct")):
+            if direct_network(interface, address):
+                result["cost"] = "local"
+                return result
+    # A negative signal is not evidence of an unlimited plan.
+    flags = path_flags(interface).splitlines()
+    if f"{interface} limited" in flags:
+        result["cost"] = "metered"
+    elif interface and f"{interface} normal" in flags:
+        # Match an explicitly trusted network by its default gateway MAC and interface.
+        arp = inspect_text("/usr/sbin/arp", "-an")
+        gateway = re.search(r"gateway:\s*([\d.]+)", inspect_text("/sbin/route", "-n", "get", "default"))
+        if gateway:
+            mac = re.search(r"\(" + re.escape(gateway[1]) + r"\) at ([a-f\d:]+) on " + re.escape(interface) + r"\b", arp)
+            if mac and f"{interface}/{mac[1]}" in network_config().get("unmetered", []):
+                result["cost"] = "unmetered"
+    return result
+
+
+def network_config():
+    config = ROOT / "network.toml"
+    return tomllib.loads(config.read_text()) if config.exists() else {}
+
+
+def result_expiry(con, info):
+    received = info["result_received"]
+    policy = json.loads(con.execute("SELECT spec FROM host_policy").fetchone()[0])
+    ttl = policy.get("received_ttl" if received is not None else "unreceived_ttl")
+    start = received if received is not None else info["finished"]
+    return start + ttl if start and ttl else None
+
+
+def log_size(jid):
+    try:
+        return (jobdir(jid) / "log").stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def forecast(con, request):
+    row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
+    if not row:
+        raise ValueError("worker is not configured")
+    capacity = json.loads(row[0])["capacity"]
+    reserved, queued, busy = con.execute("""SELECT
+        coalesce(sum(CASE WHEN state='running' THEN cpu ELSE 0 END),0),
+        count(CASE WHEN state='queued' THEN 1 END), count(CASE WHEN lane=? THEN 1 END)
+        FROM jobs WHERE state IN ('running','queued')""", (request.get("lane"),)).fetchone()
+    rows = con.execute("""SELECT id,elapsed,cpu_seconds,result_bytes FROM jobs JOIN measurements USING(id)
+        WHERE command_key=? AND has_outputs=? AND state='succeeded'
+        ORDER BY submitted DESC LIMIT 5""", (request.get("command_key"), request["has_outputs"])).fetchall()
+
+    def median(values):
+        usable = [n for n in values if n is not None]
+        return statistics.median(usable) if usable else None
+
+    history = dict(samples=len(rows), elapsed_seconds=median(r[1] for r in rows),
+                   average_cores=median(r[2]/r[1] for r in rows if r[1] and r[2] is not None),
+                   result_bytes=median(r[3] for r in rows), log_bytes=median(log_size(r[0]) for r in rows))
+    return dict(ssh_connection=os.getenv("SSH_CONNECTION"), history=history,
+                worker=dict(capacity=capacity, cpu_available=max(0, capacity-reserved),
+                            queued_jobs=queued, lane_busy=bool(busy)))
+
+
+def stream_payload(con, action, jid):
+    directory = jobdir(jid)
+    with (directory / "transfer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        info = state(con, jid)
+        result = action == "result-v2"
+        if result and (info["state"] != "succeeded" or info["released"] or info["result_purged"]):
+            raise ValueError("result unavailable, purged or released")
+        path = directory / ("result.zip" if result else "log")
+        size = path.stat().st_size if result else log_size(jid)
+        print(json.dumps(dict(ssh_connection=os.getenv("SSH_CONNECTION"), size=size,
+                              expires_at=result_expiry(con, info))), flush=True)
+        if not select.select([sys.stdin], [], [], 30)[0]:
+            return
+        line = sys.stdin.buffer.readline(32)
+        if not line:
+            return
+        count = int(line)
+        if not 0 <= count <= size or (result and count != size):
+            raise ValueError("invalid transfer size")
+        if count:
+            with path.open("rb") as src:
+                src.seek(size-count)
+                while count:
+                    chunk = src.read(min(count, MIB))
+                    if not chunk:
+                        raise ValueError("short read")
+                    sys.stdout.buffer.write(chunk)
+                    count -= len(chunk)
+
+
+class Deferred(Exception):
+    pass
+
+
+class Transfers:
+    def __init__(self, args):
+        self.allow = getattr(args, "allow_metered", False)
+        self.auto = args.action == "exec"
+        self.job_id = getattr(args, "job", None) or uuid.uuid4().hex
+        self.report = {}
+        self.routes = []
+        self.submission = "not_submitted" if args.action in ("submit", "exec") else "unknown"
+        self.next_command = None
+        self.resent = False
+
+    def ledger(self):
+        con = sqlite3.connect(ROOT / "network.db", timeout=10)
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("""CREATE TABLE IF NOT EXISTS transfers (
+                at REAL, cost TEXT, route TEXT, direction TEXT, bytes INTEGER, seconds REAL, job_id TEXT)""")
+            if "job_id" not in {r[1] for r in con.execute("PRAGMA table_info(transfers)")}:
+                # Existing rows count toward the hour, but cannot be attributed to a job.
+                con.execute("ALTER TABLE transfers ADD COLUMN job_id TEXT")
+            # A job can outlive the detailed 30-day rate history.
+            con.execute("""CREATE TABLE IF NOT EXISTS job_usage (
+                job_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL)""")
+        return con
+
+    def plan(self, host, info, receipt):
+        route = route_info(host, info.pop("ssh_connection"))
+        history = info["history"]
+        incoming = (history["result_bytes"] or 0) + (history["log_bytes"] or 0) if self.auto else 0
+        upload = receipt["upload_bytes"]
+        estimate = dict(upload_bytes=upload, expected_download_bytes=incoming if history["samples"] else None)
+        with self.ledger() as db:
+            for direction, amount in (("upload", upload), ("download", incoming)):
+                rates = [r[0] for r in db.execute("""SELECT bytes/seconds FROM transfers
+                    WHERE route=? AND direction=? AND seconds>0 AND bytes>=?
+                    ORDER BY at DESC LIMIT 10""", (json.dumps(route, sort_keys=True), direction, MIB))]
+                estimate[direction+"_seconds"] = amount/statistics.median(rates) if rates and amount else None
+        # Historical rates are advisory. Never use a slow link to change execution hosts.
+        estimates = [estimate["upload_seconds"], estimate["download_seconds"]]
+        if not incoming and (not self.auto or history["samples"]):
+            estimates[1] = 0
+        if all(value is not None for value in estimates):
+            estimate["transfer_seconds"] = sum(estimates)
+            if history["elapsed_seconds"] and sum(estimates) > history["elapsed_seconds"]:
+                self.report["advisory"] = "transfer_exceeds_worker_time"
+        self.report.update(info, route=route, estimate=estimate)
+        self.check(route, "upload", upload, incoming, preview=True)
+        return route
+
+    def check(self, route, direction, size, future=0, preview=False):
+        cost = route["cost"]
+        key = json.dumps(route, sort_keys=True)
+        now = time.time()
+        with self.ledger() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if cost in LIMITS:
+                default, hourly = LIMITS[cost]
+                config = network_config().get(cost, {})
+                cap = int(config.get("single_mib", default)*MIB)
+                hour = int(config.get("hourly_mib", hourly)*MIB)
+                used = db.execute("SELECT coalesce(sum(bytes),0) FROM transfers WHERE cost=? AND at>?",
+                                  (cost, now-3600)).fetchone()[0]
+                usage = db.execute("SELECT bytes FROM job_usage WHERE job_id=?", (self.job_id,)).fetchone()
+                spent = usage[0] if usage else 0
+                remaining = max(0, min(cap-spent, hour-used))
+                condition = ("unmetered_route_or_user_approval" if spent+size+future > cap
+                             else "hourly_budget_available_or_unmetered_route_or_user_approval")
+                self.report["budget"] = dict(remaining_bytes=remaining, hourly_used_bytes=used,
+                                             job_used_bytes=spent, job_limit_bytes=cap, hourly_limit_bytes=hour,
+                                             would_defer=size+future > remaining)
+                if not self.allow and size+future > remaining:
+                    if preview:
+                        return
+                    if direction == "logs" and self.auto:
+                        size = min(remaining, 65536, size)
+                        self.report.update(log_truncated=True, logs="tail" if size else "deferred",
+                                           logs_resume_condition=condition, logs_command=["outload", "logs", self.job_id])
+                    else:
+                        self.report.update(route=route, reason=cost, phase=direction, bytes=size,
+                                           resume_condition=condition, retryable=False,
+                                           route_changed=any(r != route for r in self.routes))
+                        raise Deferred()
+            if preview:
+                return
+            # Reserve before authorizing the remote stream. Failed attempts stay charged.
+            db.execute("DELETE FROM transfers WHERE at<?", (now-30*DAY,))
+            row = db.execute("""INSERT INTO transfers(at,cost,route,direction,bytes,job_id)
+                                VALUES(?,?,?,?,?,?)""", (now, cost, key, direction, size, self.job_id)).lastrowid
+            if cost in LIMITS and size:
+                db.execute("""INSERT INTO job_usage VALUES(?,?)
+                              ON CONFLICT(job_id) DO UPDATE SET bytes=bytes+excluded.bytes""", (self.job_id, size))
+        self.routes.append(route)
+        self.report.setdefault("routes", {})[direction] = route
+        self.report.update(route=route, route_changed=any(r != route for r in self.routes))
+        return row, size
+
+    def finish(self, row, start):
+        with self.ledger() as db:
+            db.execute("UPDATE transfers SET seconds=? WHERE rowid=?", (time.monotonic()-start, row))
+
+
+def retry(operation, enabled=True):
+    for attempt in range(3):
+        try:
+            return operation()
+        except (subprocess.CalledProcessError, BrokenPipeError, EOFError) as error:
+            if not enabled or attempt == 2 or (isinstance(error, subprocess.CalledProcessError) and error.returncode != 255):
+                raise
+            time.sleep(0.3 * (2**attempt))
+
+
+def download(host, jid, direction, target, transfers):
+    action = "logs-v2" if direction == "logs" else "result-v2"
+    cmd = worker_command(host, action, jid)
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+        try:
+            # The worker waits for authorization. A partial line must never stall both peers.
+            header = bytearray()
+            deadline = time.monotonic() + 10
+            while not header.endswith(b"\n"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([p.stdout], [], [], remaining)[0]:
+                    raise subprocess.CalledProcessError(255, cmd)
+                chunk = os.read(p.stdout.fileno(), 8192 - len(header))
+                if not chunk:
+                    raise subprocess.CalledProcessError(p.poll() or 255, cmd)
+                header.extend(chunk)
+            info = json.loads(header)
+            route = route_info(host, info["ssh_connection"])
+            if direction == "download":
+                transfers.report["expires_at"] = info["expires_at"]
+            row, count = transfers.check(route, direction, info["size"])
+            started = time.monotonic()
+            p.stdin.write(f"{count}\n".encode())
+            p.stdin.close()
+            target.seek(0)
+            target.truncate()
+            shutil.copyfileobj(p.stdout, target)
+            if p.wait() or target.tell() != count:
+                raise subprocess.CalledProcessError(255, cmd)
+            transfers.finish(row, started)
+        finally:
+            if p.poll() is None:
+                if not p.stdin.closed:
+                    p.stdin.close()
+                p.kill()
+
+
 def worker(action, arg):
     con = db()
     if action == "setup":
@@ -872,6 +1227,9 @@ def worker(action, arg):
             positive(policy["capacity"])
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
+        return
+    if action == "route":
+        print(json.dumps(dict(ssh_connection=os.getenv("SSH_CONNECTION"))))
         return
     if action == "probe":
         row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
@@ -899,6 +1257,25 @@ def worker(action, arg):
                         info["notary_profile_accessible"] = None
         print(json.dumps(info))
         return
+    if action in {"submit-command-v2", "preflight"}:
+        request = json.loads(arg)
+        details = forecast(con, request)
+        if action == "preflight":
+            print(json.dumps(details))
+            return
+        arg = request["id"]
+        print(f"outload-plan {arg} {json.dumps(details)}", file=sys.stderr, flush=True)
+        if not select.select([sys.stdin], [], [], 30)[0] or sys.stdin.buffer.readline(16) != b"send\n":
+            return
+        action = "submit-command"
+        accept(con, arg)
+    elif action in {"logs-v2", "result-v2"}:
+        return stream_payload(con, action, arg)
+    elif action == "submit-command":
+        if not con.execute("SELECT 1 FROM host_policy WHERE id=1").fetchone():
+            raise ValueError("worker is not configured")
+        print(f"outload-ready {arg}", file=sys.stderr, flush=True)
+        accept(con, arg)
     if action not in {"gc", "gc-prune", "ack", "release", "submit-command"}:
         periodic("worker", lambda: worker_gc(con, {}, automatic=True))
     if action == "stats":
@@ -937,11 +1314,6 @@ def worker(action, arg):
         if current == "queued":
             collect_job(con, arg, {}, {})
         return
-    if action == "submit-command":
-        if not con.execute("SELECT 1 FROM host_policy WHERE id=1").fetchone():
-            raise ValueError("worker is not configured")
-        print(f"outload-ready {arg}", file=sys.stderr, flush=True)
-        accept(con, arg)
     wake(con)
     if action == "lookup":
         row = con.execute("SELECT digest FROM jobs WHERE id=?", (arg,)).fetchone()
@@ -949,6 +1321,7 @@ def worker(action, arg):
         return
     info = state(con, arg)
     if action in {"submit-command", "status"}:
+        info.update(log_bytes=log_size(arg), expires_at=result_expiry(con, info))
         if action == "submit-command":
             info["ssh_connection"] = os.getenv("SSH_CONNECTION")
         measurement = con.execute("SELECT requested AS requested_cpu,cpu_source FROM measurements WHERE id=?",
@@ -991,7 +1364,9 @@ def worker(action, arg):
 def ssh_command(host, remote):
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", host):
         raise ValueError("expected an SSH host alias")
-    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote]
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+            "-S", "none", "-o", "ControlMaster=no", "-o", "ServerAliveInterval=3",
+            "-o", "ServerAliveCountMax=2", host, remote]
 
 
 def channel(host, remote, **kw):
@@ -1014,20 +1389,27 @@ def connection_from_reply(host, reply):
         return json.loads(reply).get("ssh_connection")
 
 
-def send_exec(host, jid, directory, receipt):
+def request_info(receipt, jid):
+    return json.dumps(dict(id=jid, command_key=receipt.get("command_key"),
+                           lane=receipt.get("lane"), has_outputs=receipt["has_outputs"]))
+
+
+def send_exec(host, jid, directory, receipt, transfers):
     started = time.monotonic()
-    marker = f"outload-ready {jid}\n".encode()
+    marker = f"outload-plan {jid} ".encode()
+    headers = []
     ready = threading.Event()
     done = threading.Event()
     phase = directory / "send-state.json"
     try:
-        command = worker_command(host, "submit-command", jid)
+        command = worker_command(host, "submit-command-v2", request_info(receipt, jid))
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as proc:
             def diagnostics():
                 try:
                     for line in proc.stderr:
-                        if line == marker:
+                        if line.startswith(marker):
+                            headers.append(line[len(marker):])
                             ready.set()
                             done.set()
                         else:
@@ -1042,23 +1424,49 @@ def send_exec(host, jid, directory, receipt):
                 # Allow SSH startup and the worker database's 30-second lock timeout.
                 done.wait(45)
                 if not ready.is_set():
+                    if proc.poll() == 255 and transfers.auto and not transfers.resent:
+                        transfers.resent = True
+                        time.sleep(0.3)
+                        return send_exec(host, jid, directory, receipt, transfers)
                     raise ValueError(f"worker did not signal readiness; check connection and outload setup {host}")
                 ready_seconds = time.monotonic() - started
+                route = transfers.plan(host, json.loads(headers[0]), receipt)
+                forecast_bytes = transfers.report["estimate"]["expected_download_bytes"] or 0
+                row, _ = transfers.check(route, "upload", receipt["upload_bytes"], forecast_bytes)
+                print(f"outload: {route.get('medium') or route['transport']} ({route['cost']}) "
+                      f"upload {receipt['upload_bytes']} bytes", file=sys.stderr, flush=True)
                 save(phase, {"state": "sending"})
+                transfers.submission = "unknown"
+                sent_at = time.monotonic()
+                proc.stdin.write(b"send\n")
                 with (directory / "input.zip").open("rb") as src:
                     shutil.copyfileobj(src, proc.stdin)
                 proc.stdin.close()
                 reply = proc.stdout.read()
-                if proc.wait():
-                    raise ValueError("worker did not confirm submission")
+                if proc.wait() or not reply.strip() or json.loads(reply).get("digest") != receipt["input_sha256"]:
+                    raise EOFError("worker did not confirm submission")
+                transfers.submission = "accepted"
+                transfers.finish(row, sent_at)
             finally:
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait()
                 reader.join()
         save(directory / "transfer.json", dict(upload_seconds=time.monotonic() - started, ready_seconds=ready_seconds,
-                                              ssh_connection=connection_from_reply(host, reply)))
-    except (OSError, ValueError, KeyboardInterrupt) as error:
+                                              route=route, ssh_connection=connection_from_reply(host, reply)))
+    except (OSError, ValueError, KeyboardInterrupt, EOFError) as error:
+        if phase.exists() and not isinstance(error, KeyboardInterrupt) and transfers.auto:
+            try:
+                known = retry(lambda: json.loads(call(host, "lookup", jid, stdout=subprocess.PIPE).stdout))
+            except (subprocess.CalledProcessError, ValueError):
+                known = "unconfirmed"
+            if known == receipt["input_sha256"]:
+                transfers.submission = "accepted"
+                save(directory / "transfer.json", {"confirmed": time.time()})
+                return
+            if known is None and not transfers.resent:
+                transfers.resent = True
+                return send_exec(host, jid, directory, receipt, transfers)
         if phase.exists():
             raise ValueError(f"MAY already be running; use outload resume {jid}") from error
         raise ValueError(f"NOT submitted; local execution is safe. {error}") from error
@@ -1233,11 +1641,13 @@ def snapshot(args, d):
     with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("task.json", json.dumps(task))
         pack_inputs(z)
-    metadata.update(project=task["project"], task=task_name, requested_cpu=task["cpu"],
+    metadata.update(lane=task["lane"], project=task["project"], task=task_name, requested_cpu=task["cpu"],
                     cpu_source="explicit" if explicit else "default")
     save(d / "receipt.json", dict(host=args.host, has_outputs=bool(outputs), outputs=outputs, input_sha256=digest(d / "input.zip"),
                                   prepare_seconds=time.monotonic()-start, upload_bytes=(d / "input.zip").stat().st_size,
                                   **metadata))
+    if getattr(args, "preflight", False):
+        return
     if args.action == "exec":
         print(f"outload: job {d.name} (host={args.host}, lane={lane}, cwd={cwd})", file=sys.stderr, flush=True)
     else:
@@ -1304,6 +1714,7 @@ def show_stats(args):
                 received = read(directory / "received.json")
         row.update(prepare_seconds=local.get("prepare_seconds"), upload_seconds=transfer.get("upload_seconds"),
                    ready_seconds=transfer.get("ready_seconds"), ssh_connection=transfer.get("ssh_connection"),
+                   upload_route=transfer.get("route"), download_route=received.get("route"),
                    download_seconds=received.get("download_seconds"), download_bytes=received.get("bytes"))
     print(json.dumps(result))
 
@@ -1341,6 +1752,10 @@ def client(args):
             raise ValueError("NOT submitted; register a default worker or pass --host" if args.action == "exec"
                              else "register a default worker or pass --host")
     if args.action == "probe":
+        if args.route:
+            info = json.loads(call(args.host, "route", "", stdout=subprocess.PIPE).stdout)
+            print(json.dumps(dict(host=args.host, route=route_info(args.host, info["ssh_connection"]))))
+            return
         return show_probe(args.host, args.notary_profile)
     if args.action == "stats":
         return show_stats(args)
@@ -1370,8 +1785,17 @@ def client(args):
                       max_load=args.max_load, pause_on_memory_pressure=args.pause_on_memory_pressure)
         call(args.host, "setup", json.dumps(policy))
         return
+    if getattr(args, "preflight", False):
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            snapshot(args, Path(tmp))
+            receipt = read(Path(tmp) / "receipt.json")
+            details = call(args.host, "preflight", request_info(receipt, None), stdout=subprocess.PIPE)
+            args.transfers.plan(args.host, json.loads(details.stdout), receipt)
+            print(json.dumps(dict(host=args.host, submission="not_submitted", **args.transfers.report)))
+        return
     new = args.action in {"submit", "exec"}
-    jid = uuid.uuid4().hex if new else args.job
+    jid = args.transfers.job_id if new else args.job
+    args.job = jid
     d = clientdir(jid)
     if new:
         d.mkdir(parents=True)
@@ -1397,14 +1821,14 @@ def delivery(jid, receipt, destination):
     return {"job": jid, "outputs": outputs}
 
 
-def receive_files(host, jid, d, destination, *, temporary=False):
+def receive_files(host, jid, d, destination, transfers, *, temporary=False):
     dest = Path(destination).absolute()
     check_destination(dest)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         started = time.monotonic()
         archive = Path(tmp) / "archive"
         with archive.open("wb") as f:
-            call(host, "result", jid, stdout=f)
+            retry(lambda: download(host, jid, "download", f, transfers), transfers.auto)
         download_seconds = time.monotonic() - started
         stage = Path(tmp) / "files"
         stage.mkdir()
@@ -1422,7 +1846,7 @@ def receive_files(host, jid, d, destination, *, temporary=False):
         elif dest == d / "artifacts":
             (d / "temporary-artifacts.json").unlink(missing_ok=True)
         stage.rename(dest)
-        save(d / "received.json", dict(destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
+        save(d / "received.json", dict(route=transfers.report["route"], destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
 
 
 def confirm_delivery(host, jid, release, *, required=False):
@@ -1440,8 +1864,13 @@ def confirm_delivery(host, jid, release, *, required=False):
 def client_job(args, jid, d):
     receipt = read(d / "receipt.json")
     host = receipt["host"]
+    transfers = args.transfers
+    if args.action in {"receive", "logs", "wait"}:
+        transfers.next_command = ["outload", args.action, jid]
+        transfers.submission = "accepted" if (d / "transfer.json").exists() else "unknown"
     if args.action in {"submit", "resume", "exec"}:
         if args.action == "resume":
+            transfers.next_command = ["outload", "resume", jid]
             with tempfile.TemporaryFile() as f:
                 call(host, "lookup", jid, stdout=f)
                 f.seek(0)
@@ -1449,6 +1878,7 @@ def client_job(args, jid, d):
             if known is not None:
                 if known != receipt["input_sha256"]:
                     raise ValueError("worker has different input for this job ID")
+                transfers.submission = "accepted"
                 if not (d / "transfer.json").exists():
                     save(d / "transfer.json", {"confirmed": time.time()})
                 (d / "input.zip").unlink(missing_ok=True)
@@ -1456,27 +1886,47 @@ def client_job(args, jid, d):
                 return
         if not (d / "input.zip").exists():
             raise ValueError(f"job {jid} input archive is unavailable after cleanup; submit a new job")
-        send_exec(host, jid, d, receipt)
+        transfers.next_command = ["outload", "resume", jid]
+        if not (d / "send-state.json").exists() and not (d / "transfer.json").exists():
+            transfers.submission = "not_submitted"
+        send_exec(host, jid, d, receipt, transfers)
         (d / "input.zip").unlink(missing_ok=True)
+        if args.action == "resume" and args.json:
+            call(host, "status", jid)
         if args.action == "exec":
             destination = args.dest or str(d / "artifacts")
             collect_outputs = receipt["has_outputs"]
             step = "wait"
             try:
+                transfers.next_command = ["outload", "wait", jid]
                 info = poll_job(host, jid, wait=True)
                 code = job_exit_code(info)
                 collect_outputs = info["state"] == "succeeded"
                 step = "logs"
-                call(host, "logs", jid, stdout=sys.stderr if args.json else sys.stdout)
+                transfers.report.update(task_exit_code=code, execution=info["state"])
+                transfers.next_command = ["outload", "logs", jid]
+                with tempfile.TemporaryFile() as logs:
+                    retry(lambda: download(host, jid, "logs", logs, transfers))
+                    logs.seek(0)
+                    if transfers.report.get("log_truncated"):
+                        print(f"outload: logs {transfers.report['logs']}; after budget or route change "
+                              f"use outload logs {jid}", file=sys.stderr)
+                    shutil.copyfileobj(logs, (sys.stderr if args.json else sys.stdout).buffer)
                 if receipt["has_outputs"] and collect_outputs:
                     step = "receive"
-                    receive_files(host, jid, d, destination, temporary=args.dest is None)
+                    transfers.next_command = (["outload", "receive", jid] +
+                        ([str(Path(args.dest).absolute())] if args.dest else []) +
+                        ([] if args.keep else ["--release"]) + (["--json"] if args.json else []))
+                    receive_files(host, jid, d, destination, transfers, temporary=args.dest is None)
+                    transfers.report["delivery"] = "published"
+                    transfers.report.pop("expires_at", None)
+                    transfers.next_command = ["outload", "release", jid] if not args.keep else None
                     retention = " (temporary, kept for 3d)" if args.dest is None else ""
                     print(f"Artifacts: {destination}{retention}", file=sys.stderr)
                     step = "release" if not args.keep else "status"
                     confirm_delivery(host, jid, release=not args.keep)
                 if args.json:
-                    print(json.dumps(delivery(jid, receipt, destination if collect_outputs and receipt["has_outputs"] else None) | {"code": code}))
+                    print(json.dumps(delivery(jid, receipt, destination if collect_outputs and receipt["has_outputs"] else None) | {"code": code, "submission": "accepted"} | transfers.report))
                 print(f"outload: job {jid} finished (exit={code})", file=sys.stderr)
                 return code
             except (OSError, ValueError, KeyboardInterrupt, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
@@ -1494,23 +1944,31 @@ def client_job(args, jid, d):
                     if step == "receive":
                         commands.clear()
                     commands.append(shlex.join(receive))
-                retry = ", then ".join(commands)
+                advice = ", then ".join(commands)
                 detail = str(error) or "interrupted"
-                raise ValueError(f"job accepted; retry with {retry} ({detail})") from error
+                raise ValueError(f"job accepted; retry with {advice} ({detail})") from error
     elif args.action == "release":
         call(host, "release", jid)
     elif args.action == "cancel":
         call(host, "cancel", jid)
     elif args.action == "logs":
-        call(host, "logs", jid)
+        with tempfile.TemporaryFile() as logs:
+            download(host, jid, "logs", logs, transfers)
+            logs.seek(0)
+            shutil.copyfileobj(logs, sys.stdout.buffer)
     elif args.action == "receive":
         destination = args.dest or str(d / "artifacts")
-        receive_files(host, jid, d, destination, temporary=args.dest is None)
-        if args.json:
-            print(json.dumps(delivery(jid, receipt, destination)))
+        transfers.next_command = ["outload", *sys.argv[1:]]
+        receive_files(host, jid, d, destination, transfers, temporary=args.dest is None)
+        transfers.report.update(delivery(jid, receipt, destination), delivery="published")
+        transfers.submission = "accepted"
+        transfers.next_command = ["outload", "release", jid] if args.release else None
         if args.dest is None:
             print(f"Artifacts: {destination} (temporary, kept for 3d)", file=sys.stderr)
         confirm_delivery(host, jid, args.release, required=args.release)
+        if args.json:
+            print(json.dumps(delivery(jid, receipt, destination) | dict(delivery="published", submission="accepted",
+                                                                       route=transfers.report["route"])))
     else:
         info = poll_job(host, jid, wait=args.action == "wait")
         for field in ("requested_cpu", "cpu_source"):
@@ -1530,10 +1988,7 @@ def client_job(args, jid, d):
 
 def poll_job(host, jid, *, wait):
     while True:
-        with tempfile.TemporaryFile() as f:
-            call(host, "status", jid, stdout=f)
-            f.seek(0)
-            info = json.load(f)
+        info = json.loads(retry(lambda: call(host, "status", jid, stdout=subprocess.PIPE), wait).stdout)
         if not wait or info["state"] in TERMINAL:
             return info
         time.sleep(1)
@@ -1577,6 +2032,7 @@ def main():
     stats.add_argument("--limit", type=int, help="number of recent jobs (default 100); summary uses all matches")
     probe = commands.add_parser("probe", help="inspect the current SSH connection, interface and worker CPU budget")
     probe.add_argument("--host")
+    probe.add_argument("--route", action="store_true", help="inspect transfer cost without login or signing checks")
     probe.add_argument("--notary-profile", help="check a named worker Keychain profile using notarytool history")
     for action in ("exec", "submit"):
         execute = commands.add_parser(action, help="run a command in any Git worktree",
@@ -1609,9 +2065,16 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
         execute.add_argument("--require-login-session", action="store_true", help="fail if a login session is unavailable at execution")
         execute.add_argument("--json", action="store_true", help="emit completion and absolute output paths as JSON (exec)")
         execute.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
+        execute.add_argument("--allow-metered", action="store_true", help="override transfer budgets for this invocation with user approval")
+        if action == "exec":
+            execute.add_argument("--preflight", action="store_true", help="estimate transfers and inspect worker without submitting (JSON)")
     for name in ("resume", "status", "wait", "logs", "receive", "release", "cancel"):
         sub = commands.add_parser(name, help=f"{name} a previously submitted job")
         sub.add_argument("job", help="original job ID")
+        if name in ("resume", "wait"):
+            sub.add_argument("--json", action="store_true", help="include transport errors as JSON")
+        if name in ("logs", "receive", "resume"):
+            sub.add_argument("--allow-metered", action="store_true", help="override transfer budgets with user approval")
         if name == "receive":
             sub.add_argument("dest", nargs="?", help="new permanent directory (default: temporary, 3d)")
             sub.add_argument("--json", action="store_true", help="print the job and absolute output paths")
@@ -1639,6 +2102,8 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
         counts = sweep_jobs("worker", trash_entries(), lambda path: empty_trash(path, {}))
         return int(bool(counts["worker_errors"]))
     args = parser.parse_args()
+    if args.action == "probe" and args.route and args.notary_profile:
+        parser.error("choose --route or --notary-profile")
     if args.action == "gc" and (args.prune_workspaces or args.prune_cache):
         if args.older_than is None or args.client_only:
             parser.error("lane pruning requires --older-than and worker collection")
@@ -1653,10 +2118,32 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
             parser.error("--dest requires --output")
         if args.action == "submit" and (args.dest or args.keep or args.json):
             parser.error("submit returns a job ID; use receive for delivery options")
+        if args.dry_run and getattr(args, "preflight", False):
+            parser.error("choose --dry-run or --preflight")
         if args.dry_run:
             return snapshot(args, None)
     ROOT.mkdir(exist_ok=True, parents=True)
-    return client(args)
+    transfers = args.transfers = Transfers(args)
+    try:
+        return client(args)
+    except (Deferred, OSError, ValueError, KeyError, sqlite3.Error, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
+        deferred = isinstance(exc, Deferred)
+        if not deferred and not (getattr(args, "json", False) or getattr(args, "preflight", False)):
+            raise
+        report = dict(transfers.report, job=getattr(args, "job", None), submission=transfers.submission,
+                      status="deferred" if deferred else "error", next_command=transfers.next_command)
+        if deferred:
+            report["resume_command"] = report.pop("next_command")
+            if report["phase"] == "download":
+                report["delivery"] = "deferred"
+        if not deferred:
+            report["error"] = str(exc)
+        structured = getattr(args, "json", False) or getattr(args, "preflight", False)
+        print(json.dumps(report), file=sys.stdout if structured else sys.stderr)
+        message = ("transfer deferred; do not retry until the budget or route changes "
+                   "or the user approves an override") if deferred else str(exc)
+        print(f"outload: {message}", file=sys.stderr)
+        return 75 if deferred else 1
 
 
 if __name__ == "__main__":

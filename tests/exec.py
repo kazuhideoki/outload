@@ -210,7 +210,8 @@ export SSH_CONNECTION="127.0.0.1 12345 127.0.0.1 22"
 case "$TEST_FAULT:$remote_command" in
     unknown:*_worker\ lookup*) echo null; exit 0 ;;
     offline:*|old:*submit-command*) exit 255 ;;
-    ack:*_worker\ submit*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
+    ack:*_worker\ lookup*) exit 255 ;;
+    transient:*_worker\ submit*|ack:*_worker\ submit*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
     wait:*_worker\ status*|logs:*_worker\ logs*|release:*_worker\ release*) exit 255 ;;
     receive:*_worker\ result*) printf 'partial'; exit 255 ;;
 esac
@@ -229,6 +230,10 @@ exec /bin/sh -c "$remote_command"
     assert probe["ssh_connection"].split()[2] == "127.0.0.1" and probe["cpu_budget"] > 0
     options = ("exec", "--host", "fake", "--output", "result", "--keep")
     command = ("--", "sh", "-c", "echo done >result; echo ok")
+    # A lost acceptance can be resolved by digest without another submission.
+    recovered = run(*options, "--dest", "transient", *command, extra=settings | {"TEST_FAULT": "transient"})
+    assert (sub / "transient/result").read_text() == "done\n"
+    assert json.loads(run("status", job(recovered), extra=settings).stdout)["state"] == "succeeded"
     for fault in ("old", "offline", "ack", "wait", "logs", "receive", "release"):
         opts = options[:-1] if fault == "release" else options
         if fault == "ack":

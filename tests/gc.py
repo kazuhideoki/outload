@@ -187,7 +187,7 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
         assert cmd("wait", hold, ok=False).returncode == 130
         assert not (home / "jobs" / queued / "input.zip").exists()
 
-        lost = cmd("submit", "--host", "shim", "--output", "report", "--", "cp", "data", "report", extra=shim | {"DROP": "submit-command"}, ok=False)
+        lost = cmd("submit", "--host", "shim", "--output", "report", "--", "cp", "data", "report", extra=shim | {"DROP": "submit-command-v2"}, ok=False)
         jid = lost.stdout.strip()
         client = home / "client" / jid
         assert lost.returncode and (client / "input.zip").exists()

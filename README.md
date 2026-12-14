@@ -93,6 +93,41 @@ declared outputs are cleared before running a command. The job must work with an
 
 Run `outload probe [--host HOST]` before a large transfer to inspect the current SSH endpoints, worker CPU budget and, on macOS, the local routing interface for the reported worker IP. The interface describes the route at probe time. For a proxied SSH connection the endpoint pair describes the final SSH hop. Normal submissions use their existing acknowledgement to record endpoints.
 
+## Network-aware execution
+
+Use one SSH alias per worker account. Configure direct-link preference and LAN or VPN fallback in OpenSSH, keeping the same verified host key across paths. Each outload SSH session disables socket sharing and uses server keepalives. A new connection can take another route. Update workers first with their existing setup policy. Older clients can still submit, but only updated clients enforce the following limits. A new client requires a v2 worker for guarded transfers.
+
+```sh
+outload probe --route
+outload exec --preflight --json --output dist -- make build
+outload exec --json --output dist -- make build
+```
+
+Normally run exec directly. Preflight creates and discards a real input ZIP, queries the selected worker once and never submits. Compare candidates with --host. The response includes the actual ZIP size, current route, free reservation units, queue and lane state, and up to five successful samples with the same command key and output-presence flag. It reports median worker time, cores, log and result sizes, and historical transfer estimates when available. Cache warmth, environment and specific output names can vary. An estimate is advisory. The agent chooses the execution host. Use --dry-run for offline file selection.
+
+The client checks the connection again before each upload, log and result stream, including retries. The worker waits for permission before sending payloads. Confirmed direct local prefixes are exempt. For Tailscale the client checks the current peer endpoint and its underlying route when available. On macOS a small Network.framework helper is compiled on first use under the client state directory. It checks the requested interface on each observation. A missing toolchain or ambiguous interface leaves the cost unknown. Missing evidence defaults to unknown. Route observations can change mid-stream, particularly inside a VPN. No strict carrier billing guarantee is possible.
+
+Optional overrides in ~/.outload/network.toml (or under OUTLOAD_HOME) use MiB. Defaults are shown below. Only register a known fixed-price network using its physical interface and default gateway MAC as printed by arp. Expensive or constrained paths take precedence over that list.
+
+```toml
+unmetered = [] # e.g. ["en0/aa:bb:cc:dd:ee:ff"]
+[metered]
+single_mib = 5
+hourly_mib = 30
+[unknown]
+single_mib = 30
+hourly_mib = 100
+```
+
+The single limit applies to the job ID across processes, including resume, logs, receive and retries. Upload, log and result bytes on metered and unknown paths share that job total. The current class selects the cap. Local and explicitly unmetered transfers are exempt. Each limited class also has a rolling hour shared across jobs, repositories and workers using the client state directory. Payload reservations are atomic and count failed attempts at full size. SSH overhead, control messages and traffic unrelated to payloads are excluded. Rates use recent successful transfers of at least 1 MiB. Detailed transfer records expire after 30 days on subsequent transfers. A cumulative byte count per limited job survives that cleanup. History from before job IDs were recorded still counts toward the hourly limit. Update all clients sharing a state directory together before using this ledger format.
+
+- Before sending, exec compares input plus estimated returns with both limits. Submit checks the upload alone. Unknown result size is checked again before receipt. Oversized exec logs are reduced to a tail of at most 64 KiB within budget. When no bytes remain, exec reports `logs: "deferred"`, the task exit code, `logs_resume_condition` and `logs_command`. Explicit logs requests defer instead of truncating.
+- Exit 75 with JSON status `deferred` means a guard intervened. Inspect JSON because a task can itself exit 75. Only `submission: not_submitted` permits a fresh execution elsewhere. With `unknown`, use resume on the same ID. With `accepted`, continue that job. Resume confirms or sends the frozen input, then use wait and receive.
+- With `delivery: deferred`, the task can have succeeded. Check `resume_condition` first. Never immediately replay a deferred operation. Wait for a local or unmetered route, sufficient hourly budget if applicable, or explicit user approval for an override. Then use `resume_command` before `expires_at` (Unix seconds, null for no configured expiry). Waiting alone cannot reset the job limit. No automatic release happens on deferral. Check the publication directory before retrying a failed acknowledgment.
+- Stay within budget by postponing transfers or choosing another suitable execution strategy. Only use --allow-metered with explicit user approval for that invocation. It overrides both limited classes and still records transfers. Never automatically retry a guard with the override.
+
+Run `python3 tests/network.py` for simulated budget and interruption coverage.
+
 ## Commands and recovery
 
 | Command | Behavior |

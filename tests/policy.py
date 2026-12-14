@@ -62,7 +62,9 @@ print(sum(x*x for x in range(500000)))
             jid = json.loads(result.stdout)["job"]
             assert json.loads(run("status", jid).stdout)["cpu"] == 150
         rejected = run("exec", "--cpu", "180", "--json", "--dest", str(dest), "--output", "report", "--", "python3", "task.py", check=False)
-        assert rejected.returncode != 0 and not rejected.stdout.strip()
+        error = json.loads(rejected.stdout)
+        assert rejected.returncode != 0 and error["submission"] == "not_submitted"
+        assert "new destination" in error["error"] and (dest / "report").read_text() == "two"
         stats = json.loads(run("stats", "--project").stdout)
         assert stats["summary"][0]["samples"] >= 2
         recent = stats["recent"][0]
