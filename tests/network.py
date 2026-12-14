@@ -51,6 +51,8 @@ def budgets(root):
     empty = transfers(job)
     empty.check(route, "logs", 100)
     assert empty.report["logs"] == "deferred" and empty.report["logs_command"][-1] == job.job
+    assert empty.check({"cost": "local"}, "logs", 100)[1] == 100
+    assert not {"logs", "log_truncated", "logs_resume_condition", "logs_command"}.intersection(empty.report)
     with sqlite3.connect(root / "network.db") as db:
         assert db.execute("SELECT bytes FROM transfers WHERE job_id IS NULL").fetchone() == (17,)
         db.execute("UPDATE transfers SET at=0")

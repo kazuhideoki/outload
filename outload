@@ -1069,7 +1069,6 @@ class Transfers:
         self.routes = []
         self.submission = "not_submitted" if args.action in ("submit", "exec") else "unknown"
         self.next_command = None
-        self.resent = False
 
     def ledger(self):
         con = sqlite3.connect(ROOT / "network.db", timeout=10)
@@ -1110,6 +1109,10 @@ class Transfers:
         return route
 
     def check(self, route, direction, size, future=0, preview=False):
+        if direction == "logs":
+            # Only the current attempt determines which log bytes the caller sees.
+            for name in ("log_truncated", "logs", "logs_resume_condition", "logs_command"):
+                self.report.pop(name, None)
         cost = route["cost"]
         key = json.dumps(route, sort_keys=True)
         now = time.time()
@@ -1171,6 +1174,14 @@ def retry(operation, enabled=True):
             time.sleep(0.3 * (2**attempt))
 
 
+def exit_after_eof(proc):
+    # A pipe may close slightly before the SSH process exits.
+    try:
+        return proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        return 255
+
+
 def download(host, jid, direction, target, transfers):
     action = "logs-v2" if direction == "logs" else "result-v2"
     cmd = worker_command(host, action, jid)
@@ -1185,7 +1196,7 @@ def download(host, jid, direction, target, transfers):
                     raise subprocess.CalledProcessError(255, cmd)
                 chunk = os.read(p.stdout.fileno(), 8192 - len(header))
                 if not chunk:
-                    raise subprocess.CalledProcessError(p.poll() or 255, cmd)
+                    raise subprocess.CalledProcessError(exit_after_eof(p) or 255, cmd)
                 header.extend(chunk)
             info = json.loads(header)
             route = route_info(host, info["ssh_connection"])
@@ -1394,82 +1405,89 @@ def request_info(receipt, jid):
                            lane=receipt.get("lane"), has_outputs=receipt["has_outputs"]))
 
 
-def send_exec(host, jid, directory, receipt, transfers):
+def send_once(host, jid, directory, receipt, transfers):
     started = time.monotonic()
     marker = f"outload-plan {jid} ".encode()
     headers = []
     ready = threading.Event()
     done = threading.Event()
     phase = directory / "send-state.json"
-    try:
-        command = worker_command(host, "submit-command-v2", request_info(receipt, jid))
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as proc:
-            def diagnostics():
-                try:
-                    for line in proc.stderr:
-                        if line.startswith(marker):
-                            headers.append(line[len(marker):])
-                            ready.set()
-                            done.set()
-                        else:
-                            sys.stderr.buffer.write(line)
-                            sys.stderr.buffer.flush()
-                finally:
-                    done.set()
-
-            reader = threading.Thread(target=diagnostics)
-            reader.start()
+    command = worker_command(host, "submit-command-v2", request_info(receipt, jid))
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        def diagnostics():
             try:
-                # Allow SSH startup and the worker database's 30-second lock timeout.
-                done.wait(45)
-                if not ready.is_set():
-                    if proc.poll() == 255 and transfers.auto and not transfers.resent:
-                        transfers.resent = True
-                        time.sleep(0.3)
-                        return send_exec(host, jid, directory, receipt, transfers)
-                    raise ValueError(f"worker did not signal readiness; check connection and outload setup {host}")
-                ready_seconds = time.monotonic() - started
-                route = transfers.plan(host, json.loads(headers[0]), receipt)
-                forecast_bytes = transfers.report["estimate"]["expected_download_bytes"] or 0
-                row, _ = transfers.check(route, "upload", receipt["upload_bytes"], forecast_bytes)
-                print(f"outload: {route.get('medium') or route['transport']} ({route['cost']}) "
-                      f"upload {receipt['upload_bytes']} bytes", file=sys.stderr, flush=True)
-                save(phase, {"state": "sending"})
-                transfers.submission = "unknown"
-                sent_at = time.monotonic()
-                proc.stdin.write(b"send\n")
-                with (directory / "input.zip").open("rb") as src:
-                    shutil.copyfileobj(src, proc.stdin)
-                proc.stdin.close()
-                reply = proc.stdout.read()
-                if proc.wait() or not reply.strip() or json.loads(reply).get("digest") != receipt["input_sha256"]:
-                    raise EOFError("worker did not confirm submission")
-                transfers.submission = "accepted"
-                transfers.finish(row, sent_at)
+                for line in proc.stderr:
+                    if line.startswith(marker):
+                        headers.append(line[len(marker):])
+                        ready.set()
+                        done.set()
+                    else:
+                        sys.stderr.buffer.write(line)
+                        sys.stderr.buffer.flush()
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
-                reader.join()
-        save(directory / "transfer.json", dict(upload_seconds=time.monotonic() - started, ready_seconds=ready_seconds,
-                                              route=route, ssh_connection=connection_from_reply(host, reply)))
-    except (OSError, ValueError, KeyboardInterrupt, EOFError) as error:
-        if phase.exists() and not isinstance(error, KeyboardInterrupt) and transfers.auto:
-            try:
-                known = retry(lambda: json.loads(call(host, "lookup", jid, stdout=subprocess.PIPE).stdout))
-            except (subprocess.CalledProcessError, ValueError):
-                known = "unconfirmed"
-            if known == receipt["input_sha256"]:
-                transfers.submission = "accepted"
-                save(directory / "transfer.json", {"confirmed": time.time()})
-                return
-            if known is None and not transfers.resent:
-                transfers.resent = True
-                return send_exec(host, jid, directory, receipt, transfers)
-        if phase.exists():
+                done.set()
+
+        reader = threading.Thread(target=diagnostics)
+        reader.start()
+        try:
+            # Allow SSH startup and the worker database's 30-second lock timeout.
+            finished = done.wait(45)
+            if not ready.is_set():
+                if finished and exit_after_eof(proc) == 255:
+                    raise subprocess.CalledProcessError(255, command)
+                raise ValueError(f"worker did not signal readiness; check connection and outload setup {host}")
+            ready_seconds = time.monotonic() - started
+            route = transfers.plan(host, json.loads(headers[0]), receipt)
+            forecast_bytes = transfers.report["estimate"]["expected_download_bytes"] or 0
+            row, _ = transfers.check(route, "upload", receipt["upload_bytes"], forecast_bytes)
+            print(f"outload: {route.get('medium') or route['transport']} ({route['cost']}) "
+                  f"upload {receipt['upload_bytes']} bytes", file=sys.stderr, flush=True)
+            save(phase, {"state": "sending"})
+            transfers.submission = "unknown"
+            sent_at = time.monotonic()
+            proc.stdin.write(b"send\n")
+            with (directory / "input.zip").open("rb") as src:
+                shutil.copyfileobj(src, proc.stdin)
+            proc.stdin.close()
+            reply = proc.stdout.read()
+            if proc.wait() or not reply.strip() or json.loads(reply).get("digest") != receipt["input_sha256"]:
+                raise EOFError("worker did not confirm submission")
+            transfers.submission = "accepted"
+            transfers.finish(row, sent_at)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            reader.join()
+    save(directory / "transfer.json", dict(upload_seconds=time.monotonic() - started, ready_seconds=ready_seconds,
+                                          route=route, ssh_connection=connection_from_reply(host, reply)))
+
+
+def send_exec(host, jid, directory, receipt, transfers):
+    phase = directory / "send-state.json"
+    for attempt in range(2):
+        try:
+            return send_once(host, jid, directory, receipt, transfers)
+        except (OSError, ValueError, KeyboardInterrupt, EOFError, subprocess.CalledProcessError) as error:
+            if not phase.exists():
+                if transfers.auto and attempt == 0 and isinstance(error, subprocess.CalledProcessError) and error.returncode == 255:
+                    time.sleep(0.3)
+                    continue
+                raise ValueError(f"NOT submitted; local execution is safe. {error}") from error
+            if transfers.auto and not isinstance(error, KeyboardInterrupt):
+                try:
+                    known = retry(lambda: json.loads(call(host, "lookup", jid, stdout=subprocess.PIPE).stdout))
+                except (subprocess.CalledProcessError, ValueError, OSError):
+                    known = "unconfirmed"
+                if known == receipt["input_sha256"]:
+                    transfers.submission = "accepted"
+                    save(directory / "transfer.json", {"confirmed": time.time()})
+                    return
+                # A lookup can race a pending commit. Only retry the same ID and digest.
+                if known is None and attempt == 0:
+                    continue
             raise ValueError(f"MAY already be running; use outload resume {jid}") from error
-        raise ValueError(f"NOT submitted; local execution is safe. {error}") from error
 
 
 def clientdir(jid):
@@ -1861,6 +1879,18 @@ def confirm_delivery(host, jid, release, *, required=False):
             raise
 
 
+def receive_command(jid, args, release):
+    # Approval for an override never carries over into a suggested command.
+    command = ["outload", "receive", jid]
+    if args.dest:
+        command.append(str(Path(args.dest).absolute()))
+    if release:
+        command.append("--release")
+    if args.json:
+        command.append("--json")
+    return command
+
+
 def client_job(args, jid, d):
     receipt = read(d / "receipt.json")
     host = receipt["host"]
@@ -1914,9 +1944,7 @@ def client_job(args, jid, d):
                     shutil.copyfileobj(logs, (sys.stderr if args.json else sys.stdout).buffer)
                 if receipt["has_outputs"] and collect_outputs:
                     step = "receive"
-                    transfers.next_command = (["outload", "receive", jid] +
-                        ([str(Path(args.dest).absolute())] if args.dest else []) +
-                        ([] if args.keep else ["--release"]) + (["--json"] if args.json else []))
+                    transfers.next_command = receive_command(jid, args, not args.keep)
                     receive_files(host, jid, d, destination, transfers, temporary=args.dest is None)
                     transfers.report["delivery"] = "published"
                     transfers.report.pop("expires_at", None)
@@ -1934,13 +1962,7 @@ def client_job(args, jid, d):
                 if step == "wait":
                     commands.append(f"outload logs {jid}")
                 if step in {"wait", "logs", "receive"} and receipt["has_outputs"] and collect_outputs:
-                    receive = ["outload", "receive", jid]
-                    if args.dest:
-                        receive.append(str(Path(args.dest).absolute()))
-                    if not args.keep:
-                        receive.append("--release")
-                    if args.json:
-                        receive.append("--json")
+                    receive = receive_command(jid, args, not args.keep)
                     if step == "receive":
                         commands.clear()
                     commands.append(shlex.join(receive))
@@ -1958,7 +1980,7 @@ def client_job(args, jid, d):
             shutil.copyfileobj(logs, sys.stdout.buffer)
     elif args.action == "receive":
         destination = args.dest or str(d / "artifacts")
-        transfers.next_command = ["outload", *sys.argv[1:]]
+        transfers.next_command = receive_command(jid, args, args.release)
         receive_files(host, jid, d, destination, transfers, temporary=args.dest is None)
         transfers.report.update(delivery(jid, receipt, destination), delivery="published")
         transfers.submission = "accepted"

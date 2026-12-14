@@ -209,6 +209,8 @@ export OUTLOAD_HOME="$TEST_REMOTE/.outload"
 export SSH_CONNECTION="127.0.0.1 12345 127.0.0.1 22"
 case "$TEST_FAULT:$remote_command" in
     unknown:*_worker\ lookup*) echo null; exit 0 ;;
+    early:*submit-command*)
+        if [ ! -e early ]; then touch early; exec 2>&-; sleep 0.2; exit 255; fi ;;
     offline:*|old:*submit-command*) exit 255 ;;
     ack:*_worker\ lookup*) exit 255 ;;
     transient:*_worker\ submit*|ack:*_worker\ submit*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
@@ -223,17 +225,23 @@ exec /bin/sh -c "$remote_command"
     assert "NOT submitted" in unconfigured.stderr and "worker is not configured" in unconfigured.stderr
     offline = run("exec", "--host", "fake", "--", "true", cwd=sub.parent,
                   extra=settings | {"TEST_FAULT": "offline"}, code=1)
-    assert "NOT submitted" in offline.stderr
+    assert offline.stderr.count("NOT submitted") == 1
     # Local setup in the isolated worker state avoids installing over a real remote.
     run("setup", "local", "--no-pause-on-memory-pressure", extra={"OUTLOAD_HOME": str(remote / ".outload")})
     probe = json.loads(run("probe", "--host", "fake", extra=settings).stdout)
     assert probe["ssh_connection"].split()[2] == "127.0.0.1" and probe["cpu_budget"] > 0
     options = ("exec", "--host", "fake", "--output", "result", "--keep")
     command = ("--", "sh", "-c", "echo done >result; echo ok")
+    run("exec", "--host", "fake", "--", "true", extra=settings | {"TEST_FAULT": "early"})
+    assert (remote / "early").exists()
     # A lost acceptance can be resolved by digest without another submission.
     recovered = run(*options, "--dest", "transient", *command, extra=settings | {"TEST_FAULT": "transient"})
     assert (sub / "transient/result").read_text() == "done\n"
     assert json.loads(run("status", job(recovered), extra=settings).stdout)["state"] == "succeeded"
+    failed = run("receive", job(recovered), "other", "--json", "--release", "--allow-metered",
+                 extra=settings | {"TEST_FAULT": "receive"}, code=1)
+    assert json.loads(failed.stdout)["next_command"] == [
+        "outload", "receive", job(recovered), str(sub / "other"), "--release", "--json"]
     for fault in ("old", "offline", "ack", "wait", "logs", "receive", "release"):
         opts = options[:-1] if fault == "release" else options
         if fault == "ack":
