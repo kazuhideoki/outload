@@ -215,12 +215,14 @@ case "$TEST_FAULT:$remote_command" in
     ack:*_worker\ lookup*) exit 255 ;;
     transient:*_worker\ submit*|ack:*_worker\ submit*) /bin/sh -c "$remote_command" >/dev/null; exit 255 ;;
     wait:*_worker\ status*|logs:*_worker\ logs*|release:*_worker\ release*) exit 255 ;;
+    receipt:*_worker\ result-v2*) mkdir "$TEST_CLIENT/${remote_command##* }/received.json" || exit 1 ;;
     receive:*_worker\ result*) printf 'partial'; exit 255 ;;
 esac
 exec /bin/sh -c "$remote_command"
 """)
     ssh.chmod(0o700)
-    settings = dict(PATH=str(fake) + os.pathsep + os.environ["PATH"], TEST_REMOTE=str(remote))
+    settings = dict(PATH=str(fake) + os.pathsep + os.environ["PATH"], TEST_REMOTE=str(remote),
+                    TEST_CLIENT=str(root / "state/client"))
     unconfigured = run("exec", "--host", "fake", "--", "true", cwd=sub.parent, extra=settings, code=1)
     assert "NOT submitted" in unconfigured.stderr and "worker is not configured" in unconfigured.stderr
     offline = run("exec", "--host", "fake", "--", "true", cwd=sub.parent,
@@ -296,6 +298,22 @@ exec /bin/sh -c "$remote_command"
                 run("receive", jid, dest, extra=settings)
                 assert (sub / dest / "result").read_text() == "done\n"
         assert json.loads(run("status", jid, extra=settings).stdout)["started"] == before["started"]
+    # Inject a receipt-write error without interrupting download or publication.
+    published = run(*options[:-1], "--dest", "receipt-error", "--json", *command,
+                    extra=settings | {"TEST_FAULT": "receipt"}, code=1)
+    jid = job(published)
+    dest = sub / "receipt-error"
+    assert (dest / "result").read_text() == "done\n"
+    (root / "state/client" / jid / "received.json").rmdir()
+    row = json.loads(run("status", jid, extra=settings).stdout)
+    assert row["state"] == "succeeded" and not row["released"] and not row["received"]
+    report = json.loads(published.stdout)
+    assert report["delivery"] == "published" and report["receipt_saved"] is False
+    assert report["outputs"] == [str(dest / "result")] and report["next_command"] is None
+    assert report["execution"] == "succeeded" and report["task_exit_code"] == 0
+    assert str(dest) in published.stderr and "could not save the local receipt" in published.stderr
+    assert "retry with outload receive" not in published.stderr
+
     root_ack = run("exec", "--host", "fake", "--", "true", cwd=sub.parent,
                    extra=settings | {"TEST_FAULT": "ack"}, code=1)
     root_job = job(root_ack)
