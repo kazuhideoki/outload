@@ -304,9 +304,19 @@ exec /bin/sh -c "$remote_command"
     jid = job(published)
     dest = sub / "receipt-error"
     assert (dest / "result").read_text() == "done\n"
-    (root / "state/client" / jid / "received.json").rmdir()
+    receipt_path = root / "state/client" / jid / "received.json"
+    assert receipt_path.is_dir()
     row = json.loads(run("status", jid, extra=settings).stdout)
     assert row["state"] == "succeeded" and not row["released"] and not row["received"]
+    assert row["receipt_status"] == "unreadable" and receipt_path.is_dir()
+    receipt_path.rmdir()
+    missing = json.loads(run("status", jid, extra=settings).stdout)
+    assert not missing["received"] and "receipt_status" not in missing
+    receipt_path.write_text("{")
+    corrupt = json.loads(run("status", jid, extra=settings).stdout)
+    assert corrupt["state"] == "succeeded" and not corrupt["received"]
+    assert corrupt["receipt_status"] == "unreadable" and receipt_path.read_text() == "{"
+    receipt_path.unlink()
     report = json.loads(published.stdout)
     assert report["delivery"] == "published" and report["receipt_saved"] is False
     assert report["outputs"] == [str(dest / "result")] and report["next_command"] is None

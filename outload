@@ -2012,13 +2012,21 @@ def client_job(args, jid, d):
         for field in ("requested_cpu", "cpu_source"):
             if field in info:
                 receipt.pop(field, None)
-        info.update(receipt, received=(d / "received.json").exists())
+        info.update(receipt, received=False)
         if (d / "transfer.json").exists():
             info.update(read(d / "transfer.json"))
         if (d / "purged.json").exists():
             info["client_purged"] = read(d / "purged.json")
-        if (d / "received.json").exists():
-            info["receipt"] = read(d / "received.json")
+        try:
+            received = read(d / "received.json")
+            if not isinstance(received, dict):
+                raise ValueError("expected a receipt object")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            info["receipt_status"] = "unreadable"
+        else:
+            info.update(received=True, receipt=received)
         print(json.dumps(info))
         if args.action == "wait":
             return job_exit_code(info)
