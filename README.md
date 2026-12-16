@@ -39,6 +39,12 @@ to override. Argument boundaries are preserved, including a command's own `--`.
 The client prints the combined command log to stdout after completion and the
 job ID, outcome and artifact destination to stderr. A task exit code is returned
 after successful transport. Use the diagnostic, not the exit code, to decide how to recover.
+If the artifact is published but the local receipt cannot be saved, the client
+reports the usable path and returns an error without confirming worker delivery.
+JSON reports `delivery: "published"`, `receipt_saved: false` and the output paths.
+Do not download again into that directory. If a local receipt entry cannot be
+read, `status` still reports the worker state, with `received: false` and
+`receipt_status: "unreadable"`; this does not imply the outputs are missing.
 
 `--output` paths are relative to the invocation directory, and can be repeated.
 For example, from `frontend/`, `--output dist --dest ./result` publishes

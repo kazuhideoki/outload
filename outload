@@ -1839,6 +1839,10 @@ def delivery(jid, receipt, destination):
     return {"job": jid, "outputs": outputs}
 
 
+class PublishedReceiptError(ValueError):
+    pass
+
+
 def receive_files(host, jid, d, destination, transfers, *, temporary=False):
     dest = Path(destination).absolute()
     check_destination(dest)
@@ -1851,7 +1855,8 @@ def receive_files(host, jid, d, destination, transfers, *, temporary=False):
         stage = Path(tmp) / "files"
         stage.mkdir()
         with zipfile.ZipFile(archive) as z:
-            validate_result(z, read(d / "receipt.json")["outputs"])
+            receipt = read(d / "receipt.json")
+            validate_result(z, receipt["outputs"])
             if sys.platform != "darwin":
                 unpack(z, stage)
         if sys.platform == "darwin":
@@ -1864,7 +1869,16 @@ def receive_files(host, jid, d, destination, transfers, *, temporary=False):
         elif dest == d / "artifacts":
             (d / "temporary-artifacts.json").unlink(missing_ok=True)
         stage.rename(dest)
-        save(d / "received.json", dict(route=transfers.report["route"], destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
+        try:
+            save(d / "received.json", dict(route=transfers.report["route"], destination=str(dest), bytes=archive.stat().st_size, download_seconds=download_seconds, time=time.time()))
+        except OSError as error:
+            transfers.report.update(delivery(jid, receipt, dest), delivery="published", receipt_saved=False)
+            transfers.submission = "accepted"
+            transfers.next_command = None
+            raise PublishedReceiptError(
+                f"job {jid}: artifacts are usable at {dest}; could not save the local receipt. "
+                f"Worker delivery was not confirmed ({error})"
+            ) from error
 
 
 def confirm_delivery(host, jid, release, *, required=False):
@@ -1957,6 +1971,8 @@ def client_job(args, jid, d):
                     print(json.dumps(delivery(jid, receipt, destination if collect_outputs and receipt["has_outputs"] else None) | {"code": code, "submission": "accepted"} | transfers.report))
                 print(f"outload: job {jid} finished (exit={code})", file=sys.stderr)
                 return code
+            except PublishedReceiptError:
+                raise
             except (OSError, ValueError, KeyboardInterrupt, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
                 commands = [f"outload {step} {jid}"]
                 if step == "wait":
@@ -1996,13 +2012,21 @@ def client_job(args, jid, d):
         for field in ("requested_cpu", "cpu_source"):
             if field in info:
                 receipt.pop(field, None)
-        info.update(receipt, received=(d / "received.json").exists())
+        info.update(receipt, received=False)
         if (d / "transfer.json").exists():
             info.update(read(d / "transfer.json"))
         if (d / "purged.json").exists():
             info["client_purged"] = read(d / "purged.json")
-        if (d / "received.json").exists():
-            info["receipt"] = read(d / "received.json")
+        try:
+            received = read(d / "received.json")
+            if not isinstance(received, dict):
+                raise ValueError("expected a receipt object")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            info["receipt_status"] = "unreadable"
+        else:
+            info.update(received=True, receipt=received)
         print(json.dumps(info))
         if args.action == "wait":
             return job_exit_code(info)
