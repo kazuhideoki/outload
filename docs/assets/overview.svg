@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 486" width="960" height="486" role="img" aria-labelledby="title desc">
   <title id="title">How outload works</title>
-  <desc id="desc">A client Mac freezes repository inputs and sends them over SSH to a worker Mac. Jobs from several repositories share one CPU budget; a job that does not fit waits in the queue and starts when CPU frees up. Each job runs in a cached lane workspace, and logs and outputs return to the client while you keep editing.</desc>
+  <desc id="desc">A client Mac freezes Git worktree inputs and sends them over SSH to a worker Mac. Jobs across repositories and linked worktrees share one CPU budget; a job that does not fit waits in the queue and starts when CPU frees up. Each worktree (or named lane) reuses its own cached workspace, and logs and outputs return to the client while you keep editing.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e2e8f0; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -9,7 +9,7 @@
     .h { font-size: 15px; font-weight: 600; }
     .s { font-size: 12px; }
     .xs { font-size: 11px; }
-    .a { fill: #fbbf24; } .b { fill: #60a5fa; } .ok { fill: #34d399; }
+    .a { fill: #fbbf24; } .b { fill: #60a5fa; } .c { fill: #c084fc; } .ok { fill: #34d399; }
     .anim { animation-duration: 12s; animation-iteration-count: infinite; animation-timing-function: ease-in-out; }
     .grow { transform-box: fill-box; transform-origin: left center; }
     .flow { stroke-dasharray: 6 6; animation: flow 0.8s linear infinite; }
@@ -17,16 +17,17 @@
     @keyframes flow { to { stroke-dashoffset: -12; } }
 
     /* 1. freeze and send: cards ride the SSH arrow, then appear on the worker */
-    #flashA { animation-name: flashA; } #flashB { animation-name: flashB; }
-    @keyframes flashA { 0% { opacity: 0 } 2% { opacity: 1 } 5%,6% { opacity: 0 } 8% { opacity: 1 } 11%,100% { opacity: 0 } }
+    #flashA { animation-name: flashA; } #flashB { animation-name: flashB; } #flashC { animation-name: flashC; }
+    @keyframes flashA { 0% { opacity: 0 } 2% { opacity: 1 } 5.5%,100% { opacity: 0 } }
     @keyframes flashB { 0%,2% { opacity: 0 } 3.5% { opacity: 1 } 7%,100% { opacity: 0 } }
+    @keyframes flashC { 0%,6.5% { opacity: 0 } 8% { opacity: 1 } 11.5%,100% { opacity: 0 } }
     #sshOut { animation-name: sshOut; } #sshBack { animation-name: sshBack; }
     @keyframes sshOut { 0%,3% { opacity: 0 } 5%,15% { opacity: 1 } 18%,100% { opacity: 0 } }
     @keyframes sshBack { 0%,39% { opacity: 0 } 41%,45% { opacity: 1 } 47%,58% { opacity: 0 } 60%,64% { opacity: 1 } 66%,72% { opacity: 0 } 74%,78% { opacity: 1 } 80%,100% { opacity: 0 } }
     #jobA { animation-name: jobA; } #jobB { animation-name: jobB; } #jobC { animation-name: jobC; }
-    @keyframes jobA { 0% { opacity: 0; transform: translate(114px,135px) } 2%,3% { opacity: 1; transform: translate(114px,135px) } 8% { opacity: 0; transform: translate(260px,135px) } 8.5% { opacity: 0; transform: translate(404px,272px) } 12%,96% { opacity: 1; transform: translate(434px,272px) } 99%,100% { opacity: 0; transform: translate(434px,272px) } }
-    @keyframes jobB { 0%,2% { opacity: 0; transform: translate(114px,205px) } 3.5%,5% { opacity: 1; transform: translate(114px,205px) } 10% { opacity: 0; transform: translate(260px,205px) } 10.5% { opacity: 0; transform: translate(404px,318px) } 14%,96% { opacity: 1; transform: translate(434px,318px) } 99%,100% { opacity: 0; transform: translate(434px,318px) } }
-    @keyframes jobC { 0%,7% { opacity: 0; transform: translate(114px,135px) } 8%,9% { opacity: 1; transform: translate(114px,135px) } 14% { opacity: 0; transform: translate(260px,135px) } 14.5% { opacity: 0; transform: translate(404px,197px) } 18%,39% { opacity: 1; transform: translate(434px,197px) } 41% { opacity: 0; transform: translate(434px,197px) } 41.5% { opacity: 0; transform: translate(404px,364px) } 45%,96% { opacity: 1; transform: translate(434px,364px) } 99%,100% { opacity: 0; transform: translate(434px,364px) } }
+    @keyframes jobA { 0% { opacity: 0; transform: translate(134px,118px) } 2%,3% { opacity: 1; transform: translate(134px,118px) } 8% { opacity: 0; transform: translate(276px,135px) } 8.5% { opacity: 0; transform: translate(404px,272px) } 12%,96% { opacity: 1; transform: translate(434px,272px) } 99%,100% { opacity: 0; transform: translate(434px,272px) } }
+    @keyframes jobB { 0%,2% { opacity: 0; transform: translate(134px,164px) } 3.5%,5% { opacity: 1; transform: translate(134px,164px) } 10% { opacity: 0; transform: translate(276px,148px) } 10.5% { opacity: 0; transform: translate(404px,318px) } 14%,96% { opacity: 1; transform: translate(434px,318px) } 99%,100% { opacity: 0; transform: translate(434px,318px) } }
+    @keyframes jobC { 0%,7% { opacity: 0; transform: translate(134px,210px) } 8%,9% { opacity: 1; transform: translate(134px,210px) } 14% { opacity: 0; transform: translate(276px,160px) } 14.5% { opacity: 0; transform: translate(404px,197px) } 18%,39% { opacity: 1; transform: translate(434px,197px) } 41% { opacity: 0; transform: translate(434px,197px) } 41.5% { opacity: 0; transform: translate(404px,364px) } 45%,96% { opacity: 1; transform: translate(434px,364px) } 99%,100% { opacity: 0; transform: translate(434px,364px) } }
     #keep { animation-name: keep; }
     @keyframes keep { 0%,17% { opacity: 0 } 19%,95% { opacity: 1 } 98%,100% { opacity: 0 } }
 
@@ -45,15 +46,15 @@
     @keyframes qEmpty { 0%,15% { opacity: 1 } 16%,42% { opacity: 0 } 44%,100% { opacity: 1 } }
     @keyframes qWait { 0%,17% { opacity: 0 } 19%,39% { opacity: 1 } 41%,100% { opacity: 0 } }
 
-    /* 3. each checkout + lane keeps its own cached workspace */
+    /* 3. each worktree (+ optional --lane) keeps its own cached workspace */
     #idleA { animation-name: idleA; } #idleB { animation-name: idleB; } #idleC { animation-name: idleC; }
     @keyframes idleA { 0%,9% { opacity: 1 } 11%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
     @keyframes idleB { 0%,11% { opacity: 1 } 13%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
     @keyframes idleC { 0%,41% { opacity: 1 } 43%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
-    #pA { animation-name: pA; } #pB { animation-name: pB; } #pC { animation-name: pC; }
-    @keyframes pA { 0%,12% { opacity: 1; transform: scaleX(0) } 57%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
-    @keyframes pB { 0%,14% { opacity: 1; transform: scaleX(0) } 37%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
-    @keyframes pC { 0%,45% { opacity: 1; transform: scaleX(0) } 71%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
+    #pA { animation-name: pA; transform: scaleX(0); } #pB { animation-name: pB; transform: scaleX(0); } #pC { animation-name: pC; transform: scaleX(0); }
+    @keyframes pA { 0%,11.9% { opacity: 0; transform: scaleX(0) } 12% { opacity: 1; transform: scaleX(0) } 57%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
+    @keyframes pB { 0%,13.9% { opacity: 0; transform: scaleX(0) } 14% { opacity: 1; transform: scaleX(0) } 37%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
+    @keyframes pC { 0%,44.9% { opacity: 0; transform: scaleX(0) } 45% { opacity: 1; transform: scaleX(0) } 71%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
     #rA { animation-name: rA; } #dA { animation-name: dA; }
     #rB { animation-name: rB; } #dB { animation-name: dB; }
     #rC { animation-name: rC; } #dC { animation-name: dC; }
@@ -81,7 +82,7 @@
     @keyframes st3 { 0%,37% { opacity: 0 } 39%,55% { opacity: 1 } 57%,100% { opacity: 0 } }
     @keyframes st4 { 0%,55% { opacity: 0 } 57%,96% { opacity: 1 } 98%,100% { opacity: 0 } }
 
-    /* Static fallback: lint running, two results collected, CPU gauge at 300. */
+    /* Static fallback: repo-a/feat test running, two results collected, CPU gauge at 300. */
     @media (prefers-reduced-motion: reduce) { .anim, .flow { animation-play-state: paused; animation-delay: -8.2s; } }
   </style>
   <defs>
@@ -92,7 +93,7 @@
 
   <rect x="0.5" y="0.5" width="959" height="485" rx="18" fill="#0b1220" stroke="#1e293b"/>
   <text x="24" y="40" style="font-size:22px;font-weight:700">outload</text>
-  <text x="120" y="40" class="muted" style="font-size:15px">Send repo tasks to another Mac. Keep working while they run.</text>
+  <text x="120" y="40" class="muted" style="font-size:15px">Run worktree commands on another Mac. Keep working while they run.</text>
 
   <!-- Client Mac -->
   <rect x="24" y="64" width="270" height="366" rx="14" fill="#111a2e" stroke="#243250"/>
@@ -102,15 +103,20 @@
   <text x="74" y="94" class="h">Client Mac</text>
   <text x="160" y="94" class="xs dim">where you work</text>
 
-  <rect x="44" y="120" width="230" height="56" rx="10" fill="#172238" stroke="#3a2e14"/>
-  <text x="56" y="144" class="s" style="font-weight:600">repo-a</text>
-  <text x="56" y="162" class="xs dim">checkout</text>
-  <rect id="flashA" class="anim" x="44" y="120" width="230" height="56" rx="10" fill="#fbbf24" fill-opacity="0.12" stroke="#fbbf24" stroke-width="2" opacity="0"/>
+  <rect x="44" y="112" width="230" height="38" rx="9" fill="#172238" stroke="#3a2e14"/>
+  <text x="56" y="135" class="s" style="font-weight:600">repo-a</text>
+  <text x="262" y="135" class="xs dim" text-anchor="end">worktree</text>
+  <rect id="flashA" class="anim" x="44" y="112" width="230" height="38" rx="9" fill="#fbbf24" fill-opacity="0.12" stroke="#fbbf24" stroke-width="2" opacity="0"/>
 
-  <rect x="44" y="190" width="230" height="56" rx="10" fill="#172238" stroke="#1b2f52"/>
-  <text x="56" y="214" class="s" style="font-weight:600">repo-b</text>
-  <text x="56" y="232" class="xs dim">checkout</text>
-  <rect id="flashB" class="anim" x="44" y="190" width="230" height="56" rx="10" fill="#60a5fa" fill-opacity="0.12" stroke="#60a5fa" stroke-width="2" opacity="0"/>
+  <rect x="44" y="158" width="230" height="38" rx="9" fill="#172238" stroke="#1b2f52"/>
+  <text x="56" y="181" class="s" style="font-weight:600">repo-b</text>
+  <text x="262" y="181" class="xs dim" text-anchor="end">worktree</text>
+  <rect id="flashB" class="anim" x="44" y="158" width="230" height="38" rx="9" fill="#60a5fa" fill-opacity="0.12" stroke="#60a5fa" stroke-width="2" opacity="0"/>
+
+  <rect x="44" y="204" width="230" height="38" rx="9" fill="#172238" stroke="#3b235a"/>
+  <text x="56" y="227" class="s" style="font-weight:600">repo-a/feat</text>
+  <text x="262" y="227" class="xs dim" text-anchor="end">linked worktree</text>
+  <rect id="flashC" class="anim" x="44" y="204" width="230" height="38" rx="9" fill="#c084fc" fill-opacity="0.12" stroke="#c084fc" stroke-width="2" opacity="0"/>
 
   <g id="keep" class="anim" opacity="0">
     <rect x="44" y="256" width="230" height="28" rx="14" fill="#0f2e26" stroke="#1f6f55"/>
@@ -122,7 +128,7 @@
   <g class="mono xs">
     <text id="oB" class="anim" x="56" y="346" opacity="0"><tspan class="b">repo-b</tspan> test <tspan class="ok">✓</tspan></text>
     <text id="oA" class="anim" x="56" y="368" opacity="0"><tspan class="a">repo-a</tspan> build <tspan class="ok">✓</tspan></text>
-    <text id="oC" class="anim" x="56" y="390" opacity="0"><tspan class="a">repo-a</tspan> lint <tspan class="ok">✓</tspan></text>
+    <text id="oC" class="anim" x="56" y="390" opacity="0"><tspan class="c">repo-a/feat</tspan> test <tspan class="ok">✓</tspan></text>
   </g>
 
   <!-- SSH -->
@@ -142,11 +148,11 @@
   <text x="454" y="94" class="h">Worker Mac</text>
   <text x="546" y="94" class="xs dim">does the heavy lifting</text>
 
-  <text x="424" y="124" class="xs muted">Shared CPU budget · all repos</text>
+  <text x="424" y="124" class="xs muted">Shared CPU budget · all worktrees &amp; repos</text>
   <rect x="424" y="132" width="400" height="16" rx="5" fill="#1e293b"/>
   <rect id="segA" class="anim grow" x="424" y="132" width="200" height="16" rx="5" fill="#fbbf24" opacity="0"/>
   <rect id="segB" class="anim grow" x="626" y="132" width="98" height="16" rx="5" fill="#60a5fa" opacity="0"/>
-  <rect id="segC" class="anim grow" x="626" y="132" width="148" height="16" rx="5" fill="#f59e0b" fill-opacity="0.75" opacity="0"/>
+  <rect id="segC" class="anim grow" x="626" y="132" width="148" height="16" rx="5" fill="#c084fc" opacity="0"/>
   <g class="mono s" text-anchor="end">
     <text id="u0" class="anim" x="878" y="145">0</text>
     <text id="u400" class="anim" x="878" y="145" opacity="0">400</text>
@@ -159,46 +165,46 @@
   <text x="424" y="182" class="xs muted">Queue</text>
   <rect x="424" y="190" width="492" height="40" rx="10" fill="#0d1526" stroke="#243250" stroke-dasharray="4 4"/>
   <text id="qEmpty" class="anim xs dim" x="434" y="214">empty</text>
-  <text id="qWait" class="anim xs a" x="600" y="214" opacity="0">waits: 600 + 300 &gt; 800</text>
+  <text id="qWait" class="anim xs c" x="612" y="214" opacity="0">waits: 600 + 300 &gt; 800</text>
 
-  <text x="424" y="258" class="xs muted">Lanes · cached workspace per checkout + lane (lane defaults to task name)</text>
+  <text x="424" y="258" class="xs muted">Lanes · cached workspace per worktree (or --lane)</text>
   <g>
     <rect x="424" y="266" width="492" height="38" rx="10" fill="#0d1526" stroke="#243250"/>
-    <text id="idleA" class="anim mono xs dim" x="444" y="289">repo-a build · idle</text>
-    <rect x="600" y="281" width="230" height="8" rx="4" fill="#1e293b"/>
-    <rect id="pA" class="anim grow" x="600" y="281" width="230" height="8" rx="4" fill="#fbbf24" style="transform:scaleX(0)"/>
+    <text id="idleA" class="anim mono xs dim" x="444" y="289">repo-a · idle</text>
+    <rect x="610" y="281" width="220" height="8" rx="4" fill="#1e293b"/>
+    <rect id="pA" class="anim grow" x="610" y="281" width="220" height="8" rx="4" fill="#fbbf24" opacity="0"/>
     <text id="rA" class="anim xs muted" x="906" y="289" text-anchor="end" opacity="0">running</text>
     <text id="dA" class="anim xs ok" x="906" y="289" text-anchor="end" opacity="0">done ✓</text>
 
     <rect x="424" y="312" width="492" height="38" rx="10" fill="#0d1526" stroke="#243250"/>
-    <text id="idleB" class="anim mono xs dim" x="444" y="335">repo-b test · idle</text>
-    <rect x="600" y="327" width="230" height="8" rx="4" fill="#1e293b"/>
-    <rect id="pB" class="anim grow" x="600" y="327" width="230" height="8" rx="4" fill="#60a5fa" style="transform:scaleX(0)"/>
+    <text id="idleB" class="anim mono xs dim" x="444" y="335">repo-b · idle</text>
+    <rect x="610" y="327" width="220" height="8" rx="4" fill="#1e293b"/>
+    <rect id="pB" class="anim grow" x="610" y="327" width="220" height="8" rx="4" fill="#60a5fa" opacity="0"/>
     <text id="rB" class="anim xs muted" x="906" y="335" text-anchor="end" opacity="0">running</text>
     <text id="dB" class="anim xs ok" x="906" y="335" text-anchor="end" opacity="0">done ✓</text>
 
     <rect x="424" y="358" width="492" height="38" rx="10" fill="#0d1526" stroke="#243250"/>
-        <text id="idleC" class="anim mono xs dim" x="444" y="381">repo-a lint · idle</text>
-    <rect x="600" y="373" width="230" height="8" rx="4" fill="#1e293b"/>
-    <rect id="pC" class="anim grow" x="600" y="373" width="230" height="8" rx="4" fill="#f59e0b" style="transform:scaleX(0)"/>
+    <text id="idleC" class="anim mono xs dim" x="444" y="381">repo-a/feat · idle</text>
+    <rect x="610" y="373" width="220" height="8" rx="4" fill="#1e293b"/>
+    <rect id="pC" class="anim grow" x="610" y="373" width="220" height="8" rx="4" fill="#c084fc" opacity="0"/>
     <text id="rC" class="anim xs muted" x="906" y="381" text-anchor="end" opacity="0">running</text>
     <text id="dC" class="anim xs ok" x="906" y="381" text-anchor="end" opacity="0">done ✓</text>
   </g>
-  <text x="424" y="418" class="xs dim">Same lane runs one job at a time · other lanes run in parallel</text>
+  <text x="424" y="418" class="xs dim">Same lane runs one job at a time · other worktrees &amp; lanes run in parallel</text>
 
   <!-- Moving job cards -->
   <g class="mono xs">
     <g id="jobA" class="anim" opacity="0">
-      <rect width="150" height="26" rx="7" fill="#2a2312" stroke="#fbbf24"/>
+      <rect width="162" height="26" rx="7" fill="#2a2312" stroke="#fbbf24"/>
       <text x="10" y="17"><tspan class="a">repo-a</tspan> build · 400</text>
     </g>
     <g id="jobB" class="anim" opacity="0">
-      <rect width="150" height="26" rx="7" fill="#132238" stroke="#60a5fa"/>
+      <rect width="162" height="26" rx="7" fill="#132238" stroke="#60a5fa"/>
       <text x="10" y="17"><tspan class="b">repo-b</tspan> test · 200</text>
     </g>
     <g id="jobC" class="anim" opacity="0">
-      <rect width="150" height="26" rx="7" fill="#2a2312" stroke="#f59e0b"/>
-      <text x="10" y="17"><tspan class="a">repo-a</tspan> lint · 300</text>
+      <rect width="162" height="26" rx="7" fill="#26183d" stroke="#c084fc"/>
+      <text x="10" y="17"><tspan class="c">repo-a/feat</tspan> test · 300</text>
     </g>
     <g id="retB" class="anim" opacity="0">
       <rect width="70" height="20" rx="10" fill="#0f2e26" stroke="#34d399"/>
