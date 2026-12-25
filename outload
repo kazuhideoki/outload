@@ -105,7 +105,7 @@ def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=Fal
                 raise ValueError("secret file cannot also be a helper")
             return
         for root in report_roots:
-            if path.is_relative_to(root):
+            if path.is_relative_to(root) or (root.is_relative_to(path) and (path.is_symlink() or not path.is_dir())):
                 raise ValueError(f"report overlaps input: {root.relative_to(base)}; exclude it from the snapshot")
         if path.is_symlink() and prefix:
             target = os.readlink(path)
@@ -772,8 +772,33 @@ def collect_results(directory, workdir, spec, code):
         code, outputs = 1, []
     if not outputs and not reports:
         return code, 0
-    archive_outputs(directory / "result.tmp", workdir, outputs + reports)
-    os.replace(directory / "result.tmp", directory / "result.zip")
+    temp = directory / "result.tmp"
+    errors = (ValueError, OSError, subprocess.CalledProcessError, zipfile.BadZipFile)
+    try:
+        archive_outputs(temp, workdir, outputs + reports)
+    except errors:
+        if not reports:
+            raise
+        # On the exceptional path, keep the last valid archive while trying
+        # each diagnostic. Required products must still pass validation.
+        temp.unlink(missing_ok=True)
+        valid = list(outputs)
+        if valid:
+            archive_outputs(temp, workdir, valid)
+        with tempfile.TemporaryDirectory(dir=directory) as scratch:
+            candidate = Path(scratch) / "candidate.zip"
+            for name in reports:
+                try:
+                    archive_outputs(candidate, workdir, valid + [name])
+                except errors as exc:
+                    print(f"outload: skipping report {name}: {exc}", flush=True)
+                    candidate.unlink(missing_ok=True)
+                    continue
+                os.replace(candidate, temp)
+                valid.append(name)
+        if not valid:
+            return code, 0
+    os.replace(temp, directory / "result.zip")
     return code, (directory / "result.zip").stat().st_size
 
 
@@ -1829,7 +1854,8 @@ def secret_file(path):
             data = stream.read().decode("utf-8")
         except UnicodeError:
             raise ValueError("secret file must be UTF-8") from None
-    for number, line in enumerate(data.splitlines(), 1):
+    for number, line in enumerate(data.split("\n"), 1):
+        line = line.removesuffix("\r")
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         key, sep, value = line.partition("=")
@@ -2280,7 +2306,7 @@ def client_job(args, jid, d):
                 if not collect_outputs and (info["state"] not in {"failed", "succeeded"} or info["result_bytes"] != 0):
                     files.pop("missing_reports")
                 if code and files.get("missing_reports") and not files["reports"]:
-                    print("outload: no reports produced; check working directory and report paths", file=sys.stderr)
+                    print("outload: no reports collected; check working directory, report paths and logs", file=sys.stderr)
                 if args.json:
                     print(json.dumps(files | {"code": code, "submission": "accepted"} | transfers.report))
                 print(f"outload: job {jid} finished (exit={code})", file=sys.stderr)

@@ -56,9 +56,18 @@ def main():
             none = json.loads(run("exec", "--json", "--dest", dest, "--report", "results",
                                   "--", "sh", "-c", f"exit {code}", code=code))
             assert none["missing_reports"] == ["results"]
-            assert ("no reports produced" in run.stderr) == bool(code)
+            assert ("no reports collected" in run.stderr) == bool(code)
             assert none["reports"] == [] and none["artifacts"] == "absent" and not dest.exists()
             assert not (home / "jobs" / none["job"] / "result.zip").exists()
+        for code in (0, 17):
+            mixed = json.loads(run("exec", *flags, "--json", "--", "sh", "-c",
+                                   make_both + f"; mkdir optional; ln -s /missing optional/latest; exit {code}", code=code))
+            assert len(mixed["outputs"]) == int(code == 0)
+            assert Path(mixed["reports"][0], "a").read_text() == "trace\n"
+            assert mixed["missing_reports"] == ["optional"] and "skipping report optional" in run.stderr
+        invalid = json.loads(run("exec", "--report", "bad", "--json", "--", "ln", "-s", "/missing", "bad"))
+        assert invalid["missing_reports"] == ["bad"] and invalid["artifacts"] == "absent"
+        run("exec", "--output", "bad", "--report", "ok", "--", "sh", "-c", "touch ok; ln -s /missing bad", code=1)
         missing = json.loads(run("exec", *flags, "--json", "--", "touch", "optional", code=1))
         assert not missing["outputs"] and Path(missing["reports"][0]).is_file()
         # Old files in preserved directories must not be mistaken for current reports.
@@ -71,6 +80,11 @@ def main():
         old = json.loads(run("exec", "--json", "--report", "old", "--", "true", code=1))
         assert old["submission"] == "not_submitted" and "overlaps input" in old["error"]
         run("exec", "--dry-run", "--report", "old", "--", "true", code=1)
+        (work / "alias").symlink_to("old")
+        for parent in ("old", "alias"):
+            run("exec", "--dry-run", "--report", f"{parent}/result", "--", "true", code=1)
+            assert "overlaps input" in run.stderr
+        (work / "alias").unlink()
         # A forged archive cannot reintroduce a failed command's required output.
         jid = run("submit", *flags, "--", "sh", "-c", make_both + "; exit 10").strip()
         run("wait", jid, code=10)

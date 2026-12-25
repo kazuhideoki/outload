@@ -45,7 +45,7 @@ def main():
         folder.mkdir(parents=True)
         (folder / "config.toml").write_text('[profiles.check]\nsecrets=["MY_TOKEN"]\n')
         secrets_file = repo / "private.txt"
-        secrets_file.write_text("# literal values\nMY_TOKEN=" + first + "=end\nMY_SECOND=" + second + "\n")
+        secrets_file.write_text("# literal values\nMY_TOKEN=" + first + '=end\r\nMY_SECOND="' + second + '\u2028EXTRA=x"\n')
         os.link(secrets_file, repo / "also-private")
         file_args = ("--secret-env-file", secrets_file)
         malformed = root / "malformed"
@@ -62,7 +62,12 @@ def main():
                    "assert os.environ['MY_TOKEN'].endswith('=end'); "
                    "assert 'MY_SECOND' not in os.environ")
         run("exec", "-P", "check", *file_args, *command)
-        run("exec", *file_args, "--", "sh", "-c", 'test -n "$MY_SECOND" && test ! -f private.txt')
+        run("exec", *file_args, "--", "python3", "-c",
+            """import os
+value = os.environ["MY_SECOND"]
+assert value.startswith('"') and value.endswith(chr(0x2028) + 'EXTRA=x"')
+assert "EXTRA" not in os.environ and not os.path.exists("private.txt")
+""")
         # An env file is excluded by identity even for explicit includes.
         secrets_file.unlink()
         (repo / "also-private").unlink()
