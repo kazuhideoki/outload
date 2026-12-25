@@ -134,6 +134,15 @@ os.execv(os.environ["CLI"], [os.environ["CLI"], *args])
     assert before["released"] is None and before["result_received"] is None
     path = run("receive", jid, "--json", "--allow-metered")["outputs"][0]
     assert Path(path).stat().st_size == 200000 and run("status", jid)["started"] == before["started"]
+    # A deferred report is recoverable without losing the failing exit code
+    # or delivering the product created by the same process.
+    report = run("exec", "--json", "--output", "product", "--report", "result",
+                 "--", "python3", "-c", command[-1] + ";open('product','w').close();exit(17)", code=75)
+    assert report["task_exit_code"] == 17 and report["execution"] == "failed"
+    assert report["delivery"] == "deferred" and report["artifacts"] == "available"
+    recovered = run(*report["resume_command"][1:], "--allow-metered")
+    assert recovered["outputs"] == [] and Path(recovered["reports"][0]).stat().st_size == 200000
+    assert run("status", report["job"])["artifacts"] == "purged"
     assert run(*args, "--preflight", *command)["history"]["result_bytes"] > 190000
     assert run("exec", "--json", "--preflight", *command)["history"]["samples"] == 0
     assert run(*args, *command, code=75)["submission"] == "not_submitted"
