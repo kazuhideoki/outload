@@ -31,7 +31,10 @@ def main():
 
         empty = json.loads(run("context", "--json"))
         assert empty["profiles"] == {} and not home.exists()
-        assert "No personal setup" in run("context")
+        assert empty["guide"] == ""
+        plain_context = run("context")
+        assert "No personal setup" in plain_context and "Personal guide:" not in plain_context
+        assert "outload exec [OPTIONS]" in plain_context and "outload resume ID" in plain_context
         folder = Path(empty["directory"])
         assert json.loads(run("context", "--json", cwd=linked))["directory"] == str(folder)
         assert json.loads(run("context", "--json", cwd=other))["directory"] != str(folder)
@@ -64,7 +67,9 @@ helpers = ["unsafe"]
         overview = json.loads(run("context", "--json", "-P", "browser", cwd=repo / "app"))
         assert overview["cwd"] == "app" and overview["effective"]["exclude"] == ["logs", "ignored", "browser-only-exclusion"]
         assert overview["effective"]["cpu"] == 300 and overview["helpers"] == ["run-browser", "unrelated"]
-        assert "Use the browser" in run("context", cwd=linked)
+        assert overview["guide"] == "Use the browser profile."
+        guided = run("context", cwd=linked)
+        assert guided.index("Execution guide:") < guided.index("Personal guide:") < guided.index("Use the browser")
         assert not json.loads(run("context", "--json", cwd=other))["helpers"]
         run("exec", "--dry-run", "-P", "bad", "--", "true", code=1)
         run("context", "-P", "missing", code=1)

@@ -1806,14 +1806,24 @@ def show_context(args):
     print(f"Project: {data['project']} ({root})\nDirectory: {data['cwd']}\nWorker: {data['host'] or 'use --host'}")
     print(f"Personal settings: {directory}")
     if not directory.exists():
-        print("No personal setup required. Use outload exec -- COMMAND.")
+        print("No personal setup required.")
     print("Effective settings:", json.dumps(data["effective"], ensure_ascii=False))
     for name, settings in data["profiles"].items():
         print(f"  -P {name}: {json.dumps(settings, ensure_ascii=False)}")
     if data["helpers"]:
         print("Available helpers:", ", ".join(data["helpers"]))
+    print("""
+Execution guide:
+- Follow the repository's worker requirements. From the intended directory, run its usual command:
+  outload exec [OPTIONS] -- COMMAND [ARGS...]
+- Select a profile with -P NAME. Paths for --output (required on success) and --report
+  (optional, even on failure) are relative to the current directory.
+- Receive the files before installing or launching on the requested device. Check there
+  before overwriting anything. Keep interactive checks and physical device operations there.
+- If submission is uncertain, use outload resume ID. For accepted jobs, use outload wait ID,
+  outload logs ID or outload receive ID. See outload exec --help for options.""")
     if data["guide"]:
-        print("\n" + data["guide"])
+        print("\nPersonal guide:\n" + data["guide"])
 
 
 def environment_arguments(assignments, forwarded):

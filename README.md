@@ -49,7 +49,7 @@ preserve = [".work/compiler-cache"]
 
 ### Personal settings, profiles and scripts
 
-Run `outload context` in any worktree to see the worker alias, applicable paths, available profiles, helpers and personal guide. This works offline, without a registered host or a project config. Use `outload context -P e2e --json` to inspect one resolved profile. The `directory` field points to a personal directory under `$OUTLOAD_HOME/projects/` (default `~/.outload/projects/`). Linked worktrees share it via their resolved Git common directory. Independent clones have separate directories.
+Run `outload context` in any worktree to see the worker alias, applicable paths, available profiles, helpers and personal guide. The text view also shows a shared execution guide before any personal advice. In JSON, `guide` contains only the personal guide. This works offline, without a registered host or a project config. Use `outload context -P e2e --json` to inspect one resolved profile. The `directory` field points to a personal directory under `$OUTLOAD_HOME/projects/` (default `~/.outload/projects/`). Linked worktrees share it via their resolved Git common directory. Independent clones have separate directories.
 
 To get started, create that directory and add any of these optional files there. No changes to the target repository are required.
 
