@@ -74,6 +74,29 @@ def main():
         assert cmd("wait", failure, check=False).returncode == 7
         assert "finished" in cmd("logs", failure).stdout
         assert cmd("receive", failure, "failed-output", check=False).returncode
+        # A failed diagnostic job can be resumed without supplying its secret
+        # again. Never include the fixture value in the command or report.
+        (root / "first/check.py").write_text(
+            "import os, pathlib, sys\n"
+            "assert len(os.environ['TEST_PROBE']) == 48\n"
+            "pathlib.Path('product').touch()\n"
+            "pathlib.Path('details').write_text('diagnostic')\n"
+            "sys.exit(17)\n")
+        report = cmd("submit", "--host", host, "--pass-secret", "TEST_PROBE",
+                     "--output", "product", "--report", "details", "--report", "missing",
+                     "--", "python3", "check.py", repo=root / "first",
+                     extra_env={"TEST_PROBE": os.urandom(24).hex()}).stdout.strip()
+        assert cmd("wait", report, check=False).returncode == 17
+        started = status(report)["started"]
+        cmd("resume", report)
+        for dest in ("report-one", "report-two"):
+            published = json.loads(cmd("receive", report, dest, "--json").stdout)
+            assert published["outputs"] == [] and not (root / dest / "product").exists()
+            assert published["reports"] == [str(root / dest / "details")]
+            assert (root / dest / "details").read_text() == "diagnostic"
+        assert status(report)["started"] == started
+        cmd("release", report)
+        print("PASS: temporary secret, failed diagnostic job and repeat report delivery")
         # Two one-slot jobs using the same persistent cache must serialize.
         lane_jobs = [submit("light", "first") for _ in range(2)]
         for jid in lane_jobs:

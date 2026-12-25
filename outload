@@ -32,6 +32,8 @@ import zipfile
 ROOT = Path(os.environ.get("OUTLOAD_HOME", Path.home() / ".outload")).resolve()
 SCRIPT = Path(__file__).resolve()
 TERMINAL = {"succeeded", "failed", "interrupted", "cancelled"}
+FEATURES = ["reports", "helpers", "secrets"]
+MAX_SECRET_BYTES = 128 * 1024
 
 
 DAY = 86400
@@ -80,7 +82,8 @@ def strings(items):
     return items
 
 
-def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False, preview=None, seen=None, include_root=None):
+def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=False, preview=None, seen=None,
+         include_root=None, private_file=None, report_roots=()):
     if seen is None:
         seen = set()
 
@@ -96,6 +99,14 @@ def pack(z, base, names, prefix="", exclude=(), missing_ok=False, git_inputs=Fal
         seen.add(name)
         if prefix and any(part.startswith(".env") or part in {".outload", ".npmrc"} for part in path.relative_to(base).parts):
             return
+        if private_file is not None and (path == private_file[0] or (
+                path.is_file() and os.path.samestat(path.stat(), private_file[1]))):
+            if prefix == "helpers/":
+                raise ValueError("secret file cannot also be a helper")
+            return
+        for root in report_roots:
+            if path.is_relative_to(root):
+                raise ValueError(f"report overlaps input: {root.relative_to(base)}; exclude it from the snapshot")
         if path.is_symlink() and prefix:
             target = os.readlink(path)
             if os.path.isabs(target) or not path.resolve().is_relative_to(base):
@@ -269,7 +280,7 @@ def collect_job(con, jid, policy, options):
             limit = age
         result_due = (row["released"] is not None or row["has_outputs"] == 0 or
                       expired(received if received is not None else row["finished"], limit))
-        paths = [("source.tmp", None), ("result.tmp", None), ("input.zip", "input_purged")]
+        paths = [("source.tmp", None), ("helpers", None), ("result.tmp", None), ("input.zip", "input_purged")]
         if result_due:
             paths.append(("result.zip", "result_purged"))
         for name, column in paths:
@@ -420,6 +431,18 @@ def worker_gc(con, options, *, automatic=False):
         query += " AND (has_outputs IS NOT NULL OR released IS NOT NULL)"
     ids = [row["id"] for row in con.execute(query)]
     result = sweep_jobs("worker", ids, lambda jid: collect_job(con, jid, policy, options))
+    # A crash can occur after writing a secret but before committing the
+    # queue row. Serialize orphan checks with acceptance, including retries.
+    private = ROOT / "secrets"
+    if real_directory(private):
+        for path in private.iterdir():
+            if not re.fullmatch("[a-f0-9]{32}", path.name) or not path.is_file():
+                continue
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute("SELECT state FROM jobs WHERE id=?", (path.name,)).fetchone()
+                if not options.get("dry_run") and (not row or row["state"] in TERMINAL):
+                    path.unlink(missing_ok=True)
     collect_lanes(con, policy, options, automatic, result)
     return result
 
@@ -477,6 +500,7 @@ def dispatch(con, scheduler_fd):
         for row in con.execute("SELECT * FROM jobs WHERE state='running'").fetchall():
             with (jobdir(row["id"]) / "runner.lock").open("a") as lock:
                 if try_lock(lock):
+                    secret_path(jobdir(row["id"])).unlink(missing_ok=True)
                     con.execute("UPDATE jobs SET state='interrupted',finished=? WHERE id=?",
                                 (time.time(), row["id"]))
                 else:
@@ -538,7 +562,23 @@ def login_domain():
     return None
 
 
-def execute_command(directory, command, env, cwd, *, supervisor=None, lockfd=None):
+def secret_path(directory):
+    # launchd does not inherit the worker's OUTLOAD_HOME.
+    return directory.parent.parent / "secrets" / directory.name
+
+
+def execute_command(directory, command, env, cwd, *, supervisor=None, lockfd=None, secret_names=()):
+    if secret_names:
+        # Only the final launcher reads values. In particular launchctl's
+        # plist, session.json and the scheduler environment never contain them.
+        path = secret_path(directory)
+        try:
+            values = read(path)
+        finally:
+            path.unlink(missing_ok=True)
+        if sorted(values) != sorted(secret_names):
+            raise ValueError("missing or unexpected secret names")
+        env.update(values)
     started = time.monotonic()
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     proc = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
@@ -554,9 +594,12 @@ def execute_command(directory, command, env, cwd, *, supervisor=None, lockfd=Non
             except subprocess.TimeoutExpired:
                 pass
     finally:
-        if proc.poll() is None:
+        # A shell can exit before a server it started. The group must be
+        # stopped before the next job reuses the lane, even on success.
+        try:
             terminate_group(proc.pid)
-        proc.wait()
+        finally:
+            proc.wait()
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
     return proc.returncode, cpu, time.monotonic() - started
@@ -572,19 +615,20 @@ def session_command(config_path):
         config = json.load(supervisor)
         try:
             result = execute_command(directory, config["command"], dict(os.environ) | config["env"],
-                                     config["cwd"], supervisor=supervisor, lockfd=lane.fileno())
+                                     config["cwd"], supervisor=supervisor, lockfd=lane.fileno(),
+                                     secret_names=config.get("secrets", []))
         except Exception as error:
             print(f"outload: {error}", file=sys.stderr, flush=True)
             result = (1, 0, 0)
         save(directory / "session-result.json", result)
 
 
-def run_in_session(domain, directory, command, env, cwd):
+def run_in_session(domain, directory, command, env, cwd, secret_names=()):
     label = "com.outload.job." + directory.name
     config = directory / "session.json"
     plist = directory / "session.plist"
     outcome = directory / "session-result.json"
-    save(config, dict(command=command, env=env, cwd=str(cwd)))
+    save(config, dict(command=command, env=env, cwd=str(cwd), secrets=secret_names))
     plist.write_bytes(plistlib.dumps(dict(Label=label, RunAtLoad=True,
         ProgramArguments=[sys.executable, str(SCRIPT), "_session", str(config)],
         StandardOutPath=str(directory / "log"), StandardErrorPath=str(directory / "log"))))
@@ -610,7 +654,7 @@ def run_in_session(domain, directory, command, env, cwd):
         plist.unlink(missing_ok=True)
 
 
-def validate_result(archive, outputs):
+def validate_result(archive, outputs, reports=()):
     """Check the complete path tree before native extraction into an empty directory."""
     def canonical(name):
         return unicodedata.normalize("NFD", name).casefold()
@@ -618,7 +662,13 @@ def validate_result(archive, outputs):
     spellings = {}
     links = {}
     metadata_targets = set()
+    # Only whole, present report roots are optional. Their contents and links
+    # must satisfy exactly the same constraints as required outputs.
+    members = {entry.filename.rstrip("/") for entry in archive.infolist()}
     allowed = [rel(name) for name in outputs]
+    allowed.extend(rel(name) for name in reports if name in members)
+    if not allowed:
+        raise ValueError("result archive has no declared paths")
     if any(out.parts[0] == "__MACOSX" for out in allowed):
         raise ValueError("reserved result metadata path")
     for item in archive.infolist():
@@ -713,6 +763,20 @@ def archive_outputs(path, cwd, names):
             validate_result(archive, names)
 
 
+def collect_results(directory, workdir, spec, code):
+    reports = [name for name in spec.get("reports", []) if os.path.lexists(workdir / rel(name))]
+    outputs = [] if code else spec["outputs"]
+    missing = [name for name in outputs if not os.path.lexists(workdir / rel(name))]
+    if missing:
+        print(f"outload: missing required outputs: {', '.join(missing)}", flush=True)
+        code, outputs = 1, []
+    if not outputs and not reports:
+        return code, 0
+    archive_outputs(directory / "result.tmp", workdir, outputs + reports)
+    os.replace(directory / "result.tmp", directory / "result.zip")
+    return code, (directory / "result.zip").stat().st_size
+
+
 def run_job(jid, lockfd):
     directory = jobdir(jid)
     con = db()
@@ -736,10 +800,19 @@ def run_job(jid, lockfd):
             source.mkdir()
             spec = json.loads(z.read("task.json"))
             unpack(z, source, "src/")
+            helpers = directory / "helpers"
+            if spec.get("helpers"):
+                helpers.mkdir()
+                unpack(z, helpers, "helpers/")
+            reports = [Path(spec["cwd"]) / rel(name) for name in spec.get("reports", [])]
             outputs = [Path(spec["cwd"]) / rel(name) for name in spec["outputs"]]
-            generated = [path for path in outputs if not os.path.lexists(source / path)]
+            for path in reports:
+                if os.path.lexists(source / path):
+                    raise ValueError(f"report overlaps input: {path}; exclude it from the snapshot")
+            generated = {path for path in outputs if not os.path.lexists(source / path)}
+            generated.update(reports)
             refresh(source, work, {rel(name) for name in spec["preserve"]})
-            for path in outputs:
+            for path in outputs + reports:
                 old = work / path
                 if any(p.is_symlink() for p in old.parents if p.is_relative_to(work)):
                     raise ValueError(f"symlink ancestor in output: {path}")
@@ -763,24 +836,31 @@ def run_job(jid, lockfd):
         # launcher receives job overrides and PATH, never the SSH environment.
         overrides = {"PATH": env["PATH"], "OUTLOAD_EXECUTING": "1", "OUTLOAD_JOB_ID": jid,
                      "OUTLOAD_CACHE": str(cache)} | spec["env"]
+        if spec.get("helpers"):
+            overrides["OUTLOAD_SCRIPTS"] = str(helpers)
+            overrides["PATH"] = str(helpers) + os.pathsep + overrides["PATH"]
         if not (directory / "cancel").exists():
+            secret_names = spec.get("secrets", [])
             if domain:
-                code, cpu, elapsed = run_in_session(domain, directory, spec["command"], overrides, workdir)
+                code, cpu, elapsed = run_in_session(domain, directory, spec["command"], overrides, workdir, secret_names)
             else:
-                code, cpu, elapsed = execute_command(directory, spec["command"], env | overrides, workdir, lockfd=lockfd)
+                code, cpu, elapsed = execute_command(directory, spec["command"], env | overrides, workdir,
+                                                    lockfd=lockfd, secret_names=secret_names)
             with con:
                 con.execute("UPDATE measurements SET cpu_seconds=?,elapsed=? WHERE id=?", (cpu, elapsed, jid))
-        result_bytes = 0
-        if code == 0 and spec["outputs"]:
-            archive_outputs(directory / "result.tmp", workdir, spec["outputs"])
-            os.replace(directory / "result.tmp", directory / "result.zip")
-            result_bytes = (directory / "result.zip").stat().st_size
+            if not (directory / "cancel").exists():
+                code, result_bytes = collect_results(directory, workdir, spec, code)
     except Exception as exc:
         print(f"outload: {exc}", flush=True)
         code = code or 1
+    finally:
+        secret_path(directory).unlink(missing_ok=True)
     with con:
         con.execute("BEGIN IMMEDIATE")
         cancelled = (directory / "cancel").exists()
+        if cancelled and result_bytes:
+            (directory / "result.zip").unlink(missing_ok=True)
+            result_bytes = 0
         result = "cancelled" if cancelled else "failed" if code else "succeeded"
         con.execute("UPDATE jobs SET state=?,finished=?,code=?,result_bytes=? WHERE id=?",
                     (result, time.time(), 130 if cancelled else code, result_bytes, jid))
@@ -819,7 +899,7 @@ def cpu_request(con, spec):
     return positive(cpu), source
 
 
-def accept(con, jid):
+def accept(con, jid, secrets=None, expected_digest=None):
     directory = jobdir(jid)
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=directory) as upload:
@@ -827,8 +907,13 @@ def accept(con, jid):
         upload.flush()
         path = Path(upload.name)
         checksum = digest(path)
+        if expected_digest is not None and checksum != expected_digest:
+            raise ValueError("incomplete or mismatched input")
         with zipfile.ZipFile(path) as z:
             spec = json.loads(z.read("task.json"))
+        names = spec.get("secrets", [])
+        if sorted(secrets or {}) != sorted(names) or set(names).intersection(spec.get("env", {})):
+            raise ValueError("secret names do not match input")
         with con:
             con.execute("BEGIN IMMEDIATE")
             existing = con.execute("SELECT digest FROM jobs WHERE id=?", (jid,)).fetchone()
@@ -850,8 +935,20 @@ def accept(con, jid):
                  command_label(spec["command"]), source))
             con.execute("""INSERT INTO jobs(id,digest,lane,cpu,state,submitted,has_outputs,input_bytes)
                         VALUES(?,?,?,?,'queued',?,?,?)""",
-                        (jid, checksum, spec["lane"], cpu, time.time(), bool(spec.get("outputs")),
+                        (jid, checksum, spec["lane"], cpu, time.time(), bool(spec.get("outputs") or spec.get("reports")),
                          path.stat().st_size))
+            if secrets:
+                private = secret_path(directory)
+                private.parent.mkdir(mode=0o700, exist_ok=True)
+                if not real_directory(private.parent):
+                    raise ValueError("expected a private worker secrets directory")
+                private.unlink(missing_ok=True)
+                try:
+                    with private.open("x") as out:
+                        json.dump(secrets, out)
+                except BaseException:
+                    private.unlink(missing_ok=True)
+                    raise
 
 
 MIB = 1024 * 1024
@@ -1020,9 +1117,19 @@ def forecast(con, request):
     history = dict(samples=len(rows), elapsed_seconds=median(r[1] for r in rows),
                    average_cores=median(r[2]/r[1] for r in rows if r[1] and r[2] is not None),
                    result_bytes=median(r[3] for r in rows), log_bytes=median(log_size(r[0]) for r in rows))
-    return dict(ssh_connection=os.getenv("SSH_CONNECTION"), history=history,
+    return dict(ssh_connection=os.getenv("SSH_CONNECTION"), history=history, features=FEATURES,
                 worker=dict(capacity=capacity, cpu_available=max(0, capacity-reserved),
                             queued_jobs=queued, lane_busy=bool(busy)))
+
+
+def artifact_state(info):
+    if info["state"] not in TERMINAL:
+        return "pending"
+    if info["state"] not in {"succeeded", "failed"} or not info["result_bytes"]:
+        return "absent"
+    if info["released"] is not None or info["result_purged"] is not None:
+        return "purged"
+    return "available"
 
 
 def stream_payload(con, action, jid):
@@ -1031,11 +1138,11 @@ def stream_payload(con, action, jid):
         fcntl.flock(lock, fcntl.LOCK_SH)
         info = state(con, jid)
         result = action == "result-v2"
-        if result and (info["state"] != "succeeded" or info["released"] or info["result_purged"]):
+        if result and artifact_state(info) != "available":
             raise ValueError("result unavailable, purged or released")
         path = directory / ("result.zip" if result else "log")
         size = path.stat().st_size if result else log_size(jid)
-        print(json.dumps(dict(ssh_connection=os.getenv("SSH_CONNECTION"), size=size,
+        print(json.dumps(dict(ssh_connection=os.getenv("SSH_CONNECTION"), size=size, execution=info["state"],
                               expires_at=result_expiry(con, info))), flush=True)
         if not select.select([sys.stdin], [], [], 30)[0]:
             return
@@ -1062,6 +1169,7 @@ class Deferred(Exception):
 
 class Transfers:
     def __init__(self, args):
+        self.secret_frame = b""
         self.allow = getattr(args, "allow_metered", False)
         self.auto = args.action == "exec"
         self.job_id = getattr(args, "job", None) or uuid.uuid4().hex
@@ -1085,6 +1193,9 @@ class Transfers:
         return con
 
     def plan(self, host, info, receipt):
+        unsupported = set(receipt.get("requires", [])) - set(info.pop("features", []))
+        if unsupported:
+            raise ValueError(f"worker lacks {', '.join(sorted(unsupported))}; run outload setup {host}")
         route = route_info(host, info.pop("ssh_connection"))
         history = info["history"]
         incoming = (history["result_bytes"] or 0) + (history["log_bytes"] or 0) if self.auto else 0
@@ -1202,6 +1313,7 @@ def download(host, jid, direction, target, transfers):
             route = route_info(host, info["ssh_connection"])
             if direction == "download":
                 transfers.report["expires_at"] = info["expires_at"]
+                transfers.report["execution"] = info.get("execution", "succeeded")
             row, count = transfers.check(route, direction, info["size"])
             started = time.monotonic()
             p.stdin.write(f"{count}\n".encode())
@@ -1276,10 +1388,28 @@ def worker(action, arg):
             return
         arg = request["id"]
         print(f"outload-plan {arg} {json.dumps(details)}", file=sys.stderr, flush=True)
-        if not select.select([sys.stdin], [], [], 30)[0] or sys.stdin.buffer.readline(16) != b"send\n":
+        if not select.select([sys.stdin], [], [], 30)[0]:
+            return
+        header = sys.stdin.buffer.readline(16)
+        secrets = None
+        if header == b"secrets\n":
+            if not request.get("input_sha256"):
+                raise ValueError("secret transfer requires a frozen input digest")
+            size = int.from_bytes(sys.stdin.buffer.read(4), "big")
+            if not 0 < size <= MAX_SECRET_BYTES:
+                raise ValueError("invalid secret frame length")
+            payload = sys.stdin.buffer.read(size)
+            try:
+                secrets = json.loads(payload)
+            except ValueError:
+                raise ValueError("invalid secret frame") from None
+            if len(payload) != size or not isinstance(secrets, dict) or not secrets:
+                raise ValueError("invalid secret frame")
+            validate_secrets(secrets)
+        elif header != b"send\n":
             return
         action = "submit-command"
-        accept(con, arg)
+        accept(con, arg, secrets, request.get("input_sha256"))
     elif action in {"logs-v2", "result-v2"}:
         return stream_payload(con, action, arg)
     elif action == "submit-command":
@@ -1322,6 +1452,8 @@ def worker(action, arg):
                 con.execute("UPDATE jobs SET state='cancelled',finished=?,code=130 WHERE id=?", (time.time(), arg))
             elif current == "running":
                 (directory / "cancel").touch()
+            if current in {"queued", "running"}:
+                secret_path(directory).unlink(missing_ok=True)
         if current == "queued":
             collect_job(con, arg, {}, {})
         return
@@ -1332,7 +1464,7 @@ def worker(action, arg):
         return
     info = state(con, arg)
     if action in {"submit-command", "status"}:
-        info.update(log_bytes=log_size(arg), expires_at=result_expiry(con, info))
+        info.update(log_bytes=log_size(arg), expires_at=result_expiry(con, info), artifacts=artifact_state(info))
         if action == "submit-command":
             info["ssh_connection"] = os.getenv("SSH_CONNECTION")
         measurement = con.execute("SELECT requested AS requested_cpu,cpu_source FROM measurements WHERE id=?",
@@ -1357,10 +1489,8 @@ def worker(action, arg):
         with (directory / "transfer.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             info = state(con, arg)
-            if info["state"] != "succeeded":
-                raise ValueError("only successful jobs publish outputs")
-            if info["released"] is not None or info["result_purged"] is not None:
-                raise ValueError(f"job {arg} result archive was purged or released")
+            if artifact_state(info) != "available":
+                raise ValueError("result unavailable, purged or released")
             with (directory / "result.zip").open("rb") as f:
                 shutil.copyfileobj(f, sys.stdout.buffer)
     elif action == "logs":
@@ -1402,7 +1532,8 @@ def connection_from_reply(host, reply):
 
 def request_info(receipt, jid):
     return json.dumps(dict(id=jid, command_key=receipt.get("command_key"),
-                           lane=receipt.get("lane"), has_outputs=receipt["has_outputs"]))
+                           lane=receipt.get("lane"), has_outputs=receipt["has_outputs"],
+                           input_sha256=receipt.get("input_sha256")))
 
 
 def send_once(host, jid, directory, receipt, transfers):
@@ -1446,7 +1577,7 @@ def send_once(host, jid, directory, receipt, transfers):
             save(phase, {"state": "sending"})
             transfers.submission = "unknown"
             sent_at = time.monotonic()
-            proc.stdin.write(b"send\n")
+            proc.stdin.write(transfers.secret_frame or b"send\n")
             with (directory / "input.zip").open("rb") as src:
                 shutil.copyfileobj(src, proc.stdin)
             proc.stdin.close()
@@ -1574,6 +1705,92 @@ def project_name(config, base, root, common):
     return config.get("project", {}).get("name", default)
 
 
+def project_directory(common):
+    # Never let a repository-provided name select personal files.
+    label = re.sub(r"[^a-zA-Z0-9_.-]", "_", common.parent.name)[:48]
+    return ROOT / "projects" / (label + "-" + hashlib.sha256(os.fsencode(common)).hexdigest()[:16])
+
+
+def check_keys(table, allowed, section):
+    if not isinstance(table, dict) or set(table) - allowed:
+        raise ValueError(f"invalid {section}; expected a table with keys: {', '.join(sorted(allowed))}")
+
+
+def helper_names(directory):
+    scripts = directory / "scripts"
+    if not scripts.exists():
+        return []
+    if not scripts.is_dir() or scripts.is_symlink():
+        raise ValueError("expected a real scripts directory")
+    return sorted(file.name for file in scripts.iterdir()
+                  if not file.name.startswith(".") and file.is_file() and not file.is_symlink())
+
+
+def resolve_project(root, common, profile):
+    config = project_config(root)
+    project = config.get("project", {})
+    if not isinstance(project, dict):
+        raise ValueError("expected a project table in outload.toml")
+    directory = project_directory(common)
+    path = directory / "config.toml"
+    local = tomllib.loads(path.read_text()) if path.exists() else {}
+    check_keys(local, {"project", "profiles"}, str(path))
+    defaults = local.get("project", {})
+    paths = ("include", "exclude", "preserve")
+    check_keys(defaults, set(paths), "personal project")
+    profiles = local.get("profiles", {})
+    if not isinstance(profiles, dict):
+        raise ValueError("expected a profiles table")
+    for name, settings in profiles.items():
+        check_keys(settings, {*paths, "cwd", "cpu", "reports", "helpers", "secrets", "require_login_session"}, f"profile {name}")
+        for key in paths:
+            strings(settings.get(key, []))
+        if settings.get("cwd", ".") != ".":
+            rel(settings["cwd"])
+        if "cpu" in settings:
+            positive(settings["cpu"])
+        if type(settings.get("require_login_session", False)) is not bool:
+            raise ValueError("require_login_session must be a boolean")
+        for key in ("reports", "helpers"):
+            for entry in strings(settings.get(key, [])):
+                rel(entry)
+        validate_secrets(dict.fromkeys(strings(settings.get("secrets", [])), ""))
+    if profile is not None and profile not in profiles:
+        raise ValueError(f"unknown profile: {profile}; see outload context")
+    selected = profiles.get(profile, {})
+    effective = dict(selected)
+    for key in paths:
+        effective[key] = strings(project.get(key, [])) + strings(defaults.get(key, [])) + selected.get(key, [])
+    return dict(project=project_name(config, root, root, common), root=str(root), directory=str(directory),
+                profiles=profiles, profile=profile, effective=effective)
+
+
+def show_context(args):
+    base = Path.cwd().resolve()
+    root, common = repository_context(base, require_git=True)
+    data = resolve_project(root, common, args.profile)
+    directory = Path(data["directory"])
+    guide = directory / "guide.md"
+    default = ROOT / "default-host.json"
+    data.update(cwd=base.relative_to(root).as_posix(), helpers=helper_names(directory),
+                guide=guide.read_text() if guide.is_file() else "",
+                host=read(default) if default.exists() else None)
+    if args.json:
+        print(json.dumps(data))
+        return
+    print(f"Project: {data['project']} ({root})\nDirectory: {data['cwd']}\nWorker: {data['host'] or 'use --host'}")
+    print(f"Personal settings: {directory}")
+    if not directory.exists():
+        print("No personal setup required. Use outload exec -- COMMAND.")
+    print("Effective settings:", json.dumps(data["effective"], ensure_ascii=False))
+    for name, settings in data["profiles"].items():
+        print(f"  -P {name}: {json.dumps(settings, ensure_ascii=False)}")
+    if data["helpers"]:
+        print("Available helpers:", ", ".join(data["helpers"]))
+    if data["guide"]:
+        print("\n" + data["guide"])
+
+
 def environment_arguments(assignments, forwarded):
     values = {}
     for name in forwarded:
@@ -1591,49 +1808,130 @@ def environment_arguments(assignments, forwarded):
     return values
 
 
+def validate_secrets(values):
+    for key, value in values.items():
+        if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", key) or key.startswith("OUTLOAD_")
+                or key in {"HOME", "PATH", "USER", "SHELL", "TMPDIR"}):
+            raise ValueError("invalid or reserved secret name")
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"invalid secret value for {key}")
+
+
+def secret_file(path):
+    # Literal records only. Never source an environment file or evaluate
+    # expansions. Keep the line contents out of parse diagnostics.
+    values = {}
+    with Path(path).open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SECRET_BYTES:
+            raise ValueError("expected a regular secret file of at most 128 KiB")
+        try:
+            data = stream.read().decode("utf-8")
+        except UnicodeError:
+            raise ValueError("secret file must be UTF-8") from None
+    for number, line in enumerate(data.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or key in values:
+            raise ValueError(f"invalid or duplicate secret at line {number}")
+        values[key] = value
+    if not values:
+        raise ValueError("empty secret file")
+    validate_secrets(values)
+    return values, (Path(path).resolve(), info)
+
+
+def take_secret_env(names):
+    # Keep even the initial resume lookup and local scheduler free of the
+    # requested variables. An accepted job doesn't need their values again.
+    return {key: os.environ.pop(key) for key in names if key in os.environ}
+
+
+def prepare_secrets(args, names, public=(), supplied=None):
+    source = None
+    private_file = None
+    if args.secret_env_file:
+        source, private_file = secret_file(args.secret_env_file)
+        if not names:
+            names = list(source)
+    names = sorted(set(names))
+    validate_secrets(dict.fromkeys(names, ""))
+    if set(names).intersection(public):
+        raise ValueError("a secret cannot also be a non-secret variable")
+    if names and not getattr(args, "dry_run", False):
+        if supplied is None:
+            supplied = take_secret_env(names)
+        if source is None:
+            source = supplied
+        missing = [name for name in names if name not in source]
+        if missing:
+            raise ValueError(f"provide missing secrets via environment or --secret-env-file: {', '.join(missing)}")
+        values = {key: source[key] for key in names}
+        validate_secrets(values)
+        payload = json.dumps(values).encode()
+        if len(payload) > MAX_SECRET_BYTES:
+            raise ValueError("encoded secrets exceed 128 KiB")
+        args.transfers.secret_frame = b"secrets\n" + len(payload).to_bytes(4, "big") + payload
+    return names, private_file
+
+
 def snapshot(args, d):
     start = time.monotonic()
     base = Path.cwd().resolve()
     root, common = repository_context(base, require_git=True)
     cwd = base.relative_to(root).as_posix()
     base = root
-    config = project_config(base)
+    context = resolve_project(root, common, args.profile)
+    settings = context["effective"]
+    if settings.get("cwd", cwd) != cwd:
+        raise ValueError(f"profile {args.profile} requires cwd {settings['cwd']}; cd to {root / settings['cwd']} first")
+    helpers = settings.get("helpers", [])
+    directory = Path(context["directory"])
+    if helpers and not set(helpers).issubset(helper_names(directory)):
+        raise ValueError("unknown helper; see outload context")
     command = args.command
     lane = args.lane
     task_name = f"exec[{cwd}]: {command_label(command)}"[:200]
     outputs = strings(args.output)
-    output_paths = {rel(name) for name in outputs}
-    if len(output_paths) != len(outputs) or any(not output_paths.isdisjoint(p.parents) for p in output_paths):
-        raise ValueError("output paths must be distinct and cannot overlap")
-    if args.dest and outputs:
+    reports = settings.get("reports", []) + args.report
+    output_paths = {rel(unicodedata.normalize("NFD", name).casefold()) for name in outputs + reports}
+    if any(path.parts[0] == "__macosx" for path in output_paths):
+        raise ValueError("reserved result metadata path")
+    if len(output_paths) != len(outputs + reports) or any(not output_paths.isdisjoint(p.parents) for p in output_paths):
+        raise ValueError("output and report paths must be distinct and cannot overlap")
+    if args.dest and not output_paths:
+        raise ValueError("--dest requires --output or --report")
+    if args.dest:
         check_destination(Path(args.dest).absolute())
     if not command:
         raise ValueError("empty command")
     if not isinstance(lane, str) or not lane:
         raise ValueError("expected nonempty lane")
     identity = json.dumps([os.uname().nodename, str(base), lane])
-    project = config.get("project", {})
     key = json.dumps([os.uname().nodename, str(common), cwd, command])
-    explicit = args.cpu is not None
+    cpu = args.cpu if args.cpu is not None else settings.get("cpu")
+    explicit = cpu is not None
     metadata = dict(mode="exec", cwd=cwd,
                     command_key=hashlib.sha256(key.encode()).hexdigest(), command_label=command_label(command),
-                    cpu_explicit=explicit, lane_name=lane)
-    task = dict(command=command, outputs=outputs,
-                cpu=positive(args.cpu) if explicit else 100,
-                project=project_name(config, base, root, common), task=task_name,
+                    cpu_explicit=explicit, lane_name=lane, profile=args.profile)
+    task = dict(command=command, outputs=outputs, reports=reports, helpers=helpers,
+                cpu=positive(cpu) if explicit else 100,
+                project=context["project"], task=task_name,
                 lane=hashlib.sha256(identity.encode()).hexdigest(), **metadata)
-    preserve = strings(project.get("preserve", [])) + args.preserve
+    preserve = settings["preserve"] + args.preserve
     for name in preserve:
         if any(part in {".git", ".outload"} for part in rel(name).parts):
             raise ValueError(f"reserved cache path: {name}")
-    task.update(preserve=preserve, require_login=args.require_login_session,
+    task.update(preserve=preserve, require_login=args.require_login_session or settings.get("require_login_session", False),
                 env=environment_arguments(args.env, args.pass_env))
-    exclude = strings(project.get("exclude", [])) + args.exclude
+    task["secrets"], private_file = prepare_secrets(args, settings.get("secrets", []) + args.pass_secret, task["env"])
+    exclude = settings["exclude"] + args.exclude
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=base)
     inputs = [os.fsdecode(f) for f in files.split(b"\0") if f and os.path.lexists(base / os.fsdecode(f))]
     inputs = [name for name in inputs if not any(part in {"node_modules", "target", ".outload"}
               or part.startswith(".env") for part in Path(name).parts)]
-    requested = {rel(name) for name in strings(project.get("include", [])) + args.include}
+    requested = {rel(name) for name in settings["include"] + args.include}
     extra = sorted(str(path) for path in requested)
     reserved = [".git", ".outload", ".env*", ".npmrc"]
     for name in extra:
@@ -1643,11 +1941,16 @@ def snapshot(args, d):
     inputs = [name for name in inputs if not any(name == item or name.startswith(item + "/") for item in extra)]
 
     def pack_inputs(z, preview=None):
-        pack(z, base, inputs, "src/", exclude, git_inputs=True, preview=preview)
+        roots = [base / cwd / name for name in reports]
+        pack(z, base, inputs, "src/", exclude, git_inputs=True, preview=preview,
+             private_file=private_file, report_roots=roots)
         seen = set()
         for name in extra:
-            pack(z, base, [name], "src/", exclude, preview=preview, seen=seen, include_root=rel(name))
-
+            pack(z, base, [name], "src/", exclude, preview=preview, seen=seen, include_root=rel(name),
+                 private_file=private_file, report_roots=roots)
+        if helpers:
+            pack(z, directory / "scripts", helpers, "helpers/", private_file=private_file,
+                 preview=[] if preview is not None else None)
 
     if args.dry_run:
         preview = []
@@ -1659,10 +1962,13 @@ def snapshot(args, d):
     with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("task.json", json.dumps(task))
         pack_inputs(z)
+    requires = [name for name in FEATURES if task[name]]
     metadata.update(lane=task["lane"], project=task["project"], task=task_name, requested_cpu=task["cpu"],
                     cpu_source="explicit" if explicit else "default")
-    save(d / "receipt.json", dict(host=args.host, has_outputs=bool(outputs), outputs=outputs, input_sha256=digest(d / "input.zip"),
-                                  prepare_seconds=time.monotonic()-start, upload_bytes=(d / "input.zip").stat().st_size,
+    save(d / "receipt.json", dict(host=args.host, has_outputs=bool(output_paths), outputs=outputs, reports=reports,
+                                  requires=requires, secrets=task["secrets"], input_sha256=digest(d / "input.zip"),
+                                  prepare_seconds=time.monotonic()-start,
+                                  upload_bytes=(d / "input.zip").stat().st_size + len(args.transfers.secret_frame),
                                   **metadata))
     if getattr(args, "preflight", False):
         return
@@ -1835,8 +2141,15 @@ def client(args):
 
 
 def delivery(jid, receipt, destination):
-    outputs = [str(Path(destination).absolute() / name) for name in receipt["outputs"]] if destination else []
-    return {"job": jid, "outputs": outputs}
+    def delivered(names):
+        if not destination:
+            return []
+        root = Path(destination).absolute()
+        return [str(root / name) for name in names if os.path.lexists(root / name)]
+    names = receipt.get("reports", [])
+    reports = delivered(names)
+    missing = [name for name in names if not destination or str(Path(destination).absolute() / name) not in reports]
+    return {"job": jid, "outputs": delivered(receipt["outputs"]), "reports": reports, "missing_reports": missing}
 
 
 def receive_files(host, jid, d, destination, transfers, *, temporary=False):
@@ -1851,7 +2164,9 @@ def receive_files(host, jid, d, destination, transfers, *, temporary=False):
         stage = Path(tmp) / "files"
         stage.mkdir()
         with zipfile.ZipFile(archive) as z:
-            validate_result(z, read(d / "receipt.json")["outputs"])
+            receipt = read(d / "receipt.json")
+            outputs = receipt["outputs"] if transfers.report["execution"] == "succeeded" else []
+            validate_result(z, outputs, receipt.get("reports", []))
             if sys.platform != "darwin":
                 unpack(z, stage)
         if sys.platform == "darwin":
@@ -1900,6 +2215,7 @@ def client_job(args, jid, d):
         transfers.submission = "accepted" if (d / "transfer.json").exists() else "unknown"
     if args.action in {"submit", "resume", "exec"}:
         if args.action == "resume":
+            supplied = take_secret_env(receipt.get("secrets", []))
             transfers.next_command = ["outload", "resume", jid]
             with tempfile.TemporaryFile() as f:
                 call(host, "lookup", jid, stdout=f)
@@ -1916,10 +2232,17 @@ def client_job(args, jid, d):
                 return
         if not (d / "input.zip").exists():
             raise ValueError(f"job {jid} input archive is unavailable after cleanup; submit a new job")
+        if args.action == "resume" and receipt.get("secrets"):
+            prepare_secrets(args, receipt["secrets"], supplied=supplied)
+            del supplied
+            receipt["upload_bytes"] = (d / "input.zip").stat().st_size + len(transfers.secret_frame)
         transfers.next_command = ["outload", "resume", jid]
         if not (d / "send-state.json").exists() and not (d / "transfer.json").exists():
             transfers.submission = "not_submitted"
-        send_exec(host, jid, d, receipt, transfers)
+        try:
+            send_exec(host, jid, d, receipt, transfers)
+        finally:
+            transfers.secret_frame = b""
         (d / "input.zip").unlink(missing_ok=True)
         if args.action == "resume" and args.json:
             call(host, "status", jid)
@@ -1931,9 +2254,9 @@ def client_job(args, jid, d):
                 transfers.next_command = ["outload", "wait", jid]
                 info = poll_job(host, jid, wait=True)
                 code = job_exit_code(info)
-                collect_outputs = info["state"] == "succeeded"
+                collect_outputs = artifact_state(info) == "available"
                 step = "logs"
-                transfers.report.update(task_exit_code=code, execution=info["state"])
+                transfers.report.update(task_exit_code=code, execution=info["state"], artifacts=artifact_state(info))
                 transfers.next_command = ["outload", "logs", jid]
                 with tempfile.TemporaryFile() as logs:
                     retry(lambda: download(host, jid, "logs", logs, transfers))
@@ -1953,8 +2276,13 @@ def client_job(args, jid, d):
                     print(f"Artifacts: {destination}{retention}", file=sys.stderr)
                     step = "release" if not args.keep else "status"
                     confirm_delivery(host, jid, release=not args.keep)
+                files = delivery(jid, receipt, destination if collect_outputs and receipt["has_outputs"] else None)
+                if not collect_outputs and (info["state"] not in {"failed", "succeeded"} or info["result_bytes"] != 0):
+                    files.pop("missing_reports")
+                if code and files.get("missing_reports") and not files["reports"]:
+                    print("outload: no reports produced; check working directory and report paths", file=sys.stderr)
                 if args.json:
-                    print(json.dumps(delivery(jid, receipt, destination if collect_outputs and receipt["has_outputs"] else None) | {"code": code, "submission": "accepted"} | transfers.report))
+                    print(json.dumps(files | {"code": code, "submission": "accepted"} | transfers.report))
                 print(f"outload: job {jid} finished (exit={code})", file=sys.stderr)
                 return code
             except (OSError, ValueError, KeyboardInterrupt, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
@@ -2026,6 +2354,9 @@ def main():
         "Use exec -- COMMAND for a full test or build in any Git worktree. Keep quick checks local. "
         "Use submit for asynchronous execution. See outload exec --help for artifact delivery and recovery.")
     commands = parser.add_subparsers(dest="action", required=True)
+    context = commands.add_parser("context", help="show personal settings, profiles, helpers and guide offline")
+    context.add_argument("-P", "--profile", help="resolve one personal profile")
+    context.add_argument("--json", action="store_true")
     setup = commands.add_parser("setup", help="install the worker and set its shared capacity")
     setup.add_argument("host")
     setup.add_argument("--cpu-budget", type=int)
@@ -2061,11 +2392,15 @@ def main():
             formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""Examples:
   outload exec -- cargo test --workspace
   outload exec --output reports --dest ./test-result -- make coverage
+  outload exec --report test-results -- npm run test:e2e
+  outload exec -P checks -- make integration
   outload exec --dry-run -- make build
 
 Inputs include tracked and nonignored untracked files across the Git worktree.
 .env*, target, node_modules, .git and .outload are automatically omitted.
-The root config's project.exclude applies everywhere. Run in the caller's
+Run outload context to discover personal profiles and helpers. Use --report
+for generated paths that may be missing or produced on failure. Only secret
+names belong on the command line. Run in the caller's
 relative directory, with a shared cache and serial execution per worktree/lane.
 Use a worker with the required tools. On macOS a logged-in user session is
 used automatically. Install or launch received apps on the requested Mac. Combined stdout + stderr is printed
@@ -2073,9 +2408,11 @@ after completion. Job IDs, artifact paths and recovery advice go to stderr.
 Use --json for delivered absolute output paths; use receive ID --json to recover.
 After uncertain acceptance use resume ID. Never repeat the command blindly; an exit code alone cannot establish non-submission.""")
         execute.add_argument("--host", help="worker SSH alias (default: registered worker)")
+        execute.add_argument("-P", "--profile", help="apply a personal profile from outload context")
         execute.add_argument("--cpu", type=int, help="override automatic CPU request (100 = one core); otherwise use recent successful runs, initially 100")
         execute.add_argument("--lane", default="default", help="worker workspace name (default: default)")
-        execute.add_argument("--output", default=[], action="append", metavar="PATH", help="return a caller-relative path (repeatable)")
+        execute.add_argument("--output", default=[], action="append", metavar="PATH", help="require a caller-relative path on success (repeatable)")
+        execute.add_argument("--report", default=[], action="append", metavar="PATH", help="return a generated caller-relative path if present, even on failure (repeatable)")
         execute.add_argument("--dest", help="publish outputs to a new directory under an existing parent (default: temporary, 3d)")
         execute.add_argument("--keep", action="store_true", help="keep worker results available after delivery")
         execute.add_argument("--exclude", default=[], action="append", metavar="PATTERN", help="exclude a Git-root-relative pattern (repeatable)")
@@ -2084,8 +2421,10 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
         execute.add_argument("--preserve", default=[], action="append", help="retain a Git-root-relative build cache between jobs")
         execute.add_argument("--env", default=[], action="append", metavar="KEY=VALUE", help="set a non-secret worker variable")
         execute.add_argument("--pass-env", default=[], action="append", metavar="KEY", help="forward a named non-secret variable")
+        execute.add_argument("--pass-secret", default=[], action="append", metavar="KEY", help="inject a named secret at command startup (repeatable)")
+        execute.add_argument("--secret-env-file", metavar="FILE", help="use only this file for secrets (literal KEY=VALUE, quotes retained, all keys unless selected)")
         execute.add_argument("--require-login-session", action="store_true", help="fail if a login session is unavailable at execution")
-        execute.add_argument("--json", action="store_true", help="emit completion and absolute output paths as JSON (exec)")
+        execute.add_argument("--json", action="store_true", help="emit completion and absolute output/report paths as JSON (exec)")
         execute.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
         execute.add_argument("--allow-metered", action="store_true", help="override transfer budgets for this invocation with user approval")
         if action == "exec":
@@ -2095,6 +2434,8 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
         sub.add_argument("job", help="original job ID")
         if name in ("resume", "wait"):
             sub.add_argument("--json", action="store_true", help="include transport errors as JSON")
+        if name == "resume":
+            sub.add_argument("--secret-env-file", metavar="FILE", help="re-supply literal KEY=VALUE secrets (quotes retained, no environment fallback) only for a missing job")
         if name in ("logs", "receive", "resume"):
             sub.add_argument("--allow-metered", action="store_true", help="override transfer budgets with user approval")
         if name == "receive":
@@ -2124,6 +2465,8 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
         counts = sweep_jobs("worker", trash_entries(), lambda path: empty_trash(path, {}))
         return int(bool(counts["worker_errors"]))
     args = parser.parse_args()
+    if args.action == "context":
+        return show_context(args)
     if args.action == "probe" and args.route and args.notary_profile:
         parser.error("choose --route or --notary-profile")
     if args.action == "gc" and (args.prune_workspaces or args.prune_cache):
@@ -2136,8 +2479,8 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
             args.command = args.command[1:]
         if not args.command or not args.command[0]:
             parser.error("provide a command after --")
-        if args.dest and not args.output:
-            parser.error("--dest requires --output")
+        if args.dest and not (args.output or args.report or args.profile):
+            parser.error("--dest requires --output or --report")
         if args.action == "submit" and (args.dest or args.keep or args.json):
             parser.error("submit returns a job ID; use receive for delivery options")
         if args.dry_run and getattr(args, "preflight", False):
