@@ -167,11 +167,24 @@ def unpack(z, dest, prefix=""):
         path.chmod(0o700 if entry.external_attr >> 16 & 0o100 else 0o600)
 
 
+def make_writable(fd):
+    # Only repair owned directories opened without following symlinks.
+    info = os.fstat(fd)
+    if info.st_uid == os.geteuid() and info.st_mode & 0o300 != 0o300:
+        os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o300)
+
+
 def discard(path):
     if path.is_symlink() or not path.is_dir():
         path.unlink(missing_ok=True)
     else:
-        shutil.rmtree(path)
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            # Generated trees can contain read-only directories.
+            for _, _, _, fd in os.fwalk(path):
+                make_writable(fd)
+            shutil.rmtree(path)
 
 
 def refresh(source, work, preserve=frozenset(), prefix=Path()):
@@ -179,6 +192,12 @@ def refresh(source, work, preserve=frozenset(), prefix=Path()):
     if work.is_symlink():
         raise ValueError("workspace must be a real directory")
     work.mkdir(exist_ok=True)
+    if work.stat().st_mode & 0o300 != 0o300:
+        fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            make_writable(fd)
+        finally:
+            os.close(fd)
     for old in work.iterdir():
         incoming = source / old.name if source is not None else None
         if incoming is None or not os.path.lexists(incoming):
@@ -376,16 +395,7 @@ def empty_trash(path, options):
 def remove_retired(path, options):
     size = payload_size(path) if options.get("report_size") else 0
     if not options.get("dry_run"):
-        try:
-            shutil.rmtree(path)
-        except PermissionError:
-            # Dependency caches can contain read-only directories. Repair only
-            # owned directories in the retired tree, never file or symlink targets.
-            for _, _, _, fd in os.fwalk(path):
-                info = os.fstat(fd)
-                if info.st_uid == os.geteuid() and info.st_mode & 0o300 != 0o300:
-                    os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o300)
-            shutil.rmtree(path)
+        discard(path)
     return size
 
 

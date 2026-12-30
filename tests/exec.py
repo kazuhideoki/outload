@@ -102,6 +102,16 @@ def main():
         echoes = [item for item in groups["summary"] if item["command_label"] == "echo"]
         assert len(groups["recent"]) == 1 and len({item["command_key"] for item in echoes}) == 2
 
+        # A read-only tree left behind by a job must not poison the next
+        # checkout, even when a generated directory becomes a source directory.
+        run("exec", "--", "sh", "-ec",
+            "mkdir -p generated/nested incoming; touch generated/nested/old incoming/old; "
+            "chmod 555 generated/nested generated incoming", cwd=first)
+        (first / "incoming").mkdir()
+        (first / "incoming/new").write_text("fresh")
+        run("exec", "--", "sh", "-ec",
+            "test ! -e generated; test ! -e incoming/old; test -f incoming/new", cwd=first)
+
         # Only one concurrent job can reuse the prepared cache. Others get fresh slots.
         run("exec", "--", "sh", "-c", "mkdir -p target; touch target/ready", cwd=first)
 
