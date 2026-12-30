@@ -105,12 +105,12 @@ def main():
         # A read-only tree left behind by a job must not poison the next
         # checkout, even when a generated directory becomes a source directory.
         run("exec", "--", "sh", "-ec",
-            "mkdir -p generated/nested incoming; touch generated/nested/old incoming/old; "
-            "chmod 555 generated/nested generated incoming", cwd=first)
+            "mkdir -p generated/nested incoming unreadable; touch generated/nested/old incoming/old; "
+            "chmod 555 generated; chmod 000 generated/nested unreadable; chmod 333 incoming", cwd=first)
         (first / "incoming").mkdir()
         (first / "incoming/new").write_text("fresh")
         run("exec", "--", "sh", "-ec",
-            "test ! -e generated; test ! -e incoming/old; test -f incoming/new", cwd=first)
+            "test ! -e generated; test ! -e unreadable; test ! -e incoming/old; test -f incoming/new", cwd=first)
 
         # Only one concurrent job can reuse the prepared cache. Others get fresh slots.
         run("exec", "--", "sh", "-c", "mkdir -p target; touch target/ready", cwd=first)

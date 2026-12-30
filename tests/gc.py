@@ -93,7 +93,8 @@ if sys.argv[1:2] == ["_trash"]:
     readonly = leftover / "modules"
     readonly.mkdir()
     (readonly / "partial").write_bytes(b"left")
-    readonly.chmod(0o555)
+    readonly.chmod(0o000)
+    leftover.chmod(0o333)
     counts = json.loads(cmd("gc", "--worker-only").stdout)
     assert counts["worker_bytes"] == 4 and not leftover.exists()
     assert counts["worker_workspaces_pruned"] == 0

@@ -167,11 +167,19 @@ def unpack(z, dest, prefix=""):
         path.chmod(0o700 if entry.external_attr >> 16 & 0o100 else 0o600)
 
 
-def make_writable(fd):
-    # Only repair owned directories opened without following symlinks.
-    info = os.fstat(fd)
-    if info.st_uid == os.geteuid() and info.st_mode & 0o300 != 0o300:
-        os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o300)
+def repair_directory(path):
+    # A mode-000 directory cannot be opened for fchmod. Never follow a link
+    # or change a file, including a hard link to a file outside the slot.
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o700 != 0o700:
+        os.chmod(path, stat.S_IMODE(info.st_mode) | 0o700, follow_symlinks=False)
+
+
+def repair_tree(path):
+    repair_directory(path)
+    for parent, directories, _ in os.walk(path):
+        for name in directories:
+            repair_directory(Path(parent) / name)
 
 
 def discard(path):
@@ -182,8 +190,7 @@ def discard(path):
             shutil.rmtree(path)
         except PermissionError:
             # Generated trees can contain read-only directories.
-            for _, _, _, fd in os.fwalk(path):
-                make_writable(fd)
+            repair_tree(path)
             shutil.rmtree(path)
 
 
@@ -192,12 +199,7 @@ def refresh(source, work, preserve=frozenset(), prefix=Path()):
     if work.is_symlink():
         raise ValueError("workspace must be a real directory")
     work.mkdir(exist_ok=True)
-    if work.stat().st_mode & 0o300 != 0o300:
-        fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            make_writable(fd)
-        finally:
-            os.close(fd)
+    repair_directory(work)
     for old in work.iterdir():
         incoming = source / old.name if source is not None else None
         if incoming is None or not os.path.lexists(incoming):
@@ -381,6 +383,8 @@ def trash_entries():
 def empty_trash(path, options):
     # The directory inode itself is the per-token lock and survives rename.
     try:
+        if not options.get("dry_run"):
+            repair_directory(path)
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return 0
@@ -393,6 +397,8 @@ def empty_trash(path, options):
 
 
 def remove_retired(path, options):
+    if options.get("report_size") and not options.get("dry_run"):
+        repair_tree(path)
     size = payload_size(path) if options.get("report_size") else 0
     if not options.get("dry_run"):
         discard(path)
@@ -419,6 +425,7 @@ def collect_slot(con, path, policy_key, ttl, explicit, options, automatic):
             if not real_directory(trash):
                 raise ValueError("trash must be a real directory")
             retired = trash / uuid.uuid4().hex
+            repair_directory(path)
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             locks.callback(os.close, fd)
             if not try_lock(fd):
@@ -898,6 +905,7 @@ def run_job(jid, lockfd):
         if cache.is_symlink():
             raise ValueError("cache must be a real directory")
         cache.mkdir(parents=True, exist_ok=True)
+        repair_directory(cache)
         work = ROOT / "workspaces" / cache.name
         work.parent.mkdir(exist_ok=True)
         with zipfile.ZipFile(directory / "input.zip") as z:
@@ -919,8 +927,17 @@ def run_job(jid, lockfd):
             refresh(source, work, {rel(name) for name in spec["preserve"]})
             for path in outputs + reports:
                 old = work / path
-                if any(p.is_symlink() for p in old.parents if p.is_relative_to(work)):
-                    raise ValueError(f"symlink ancestor in output: {path}")
+                # Preserved subtrees are skipped by refresh. Only visit ancestors
+                # of declared paths, from the workspace down, before probing old.
+                parent = work
+                for part in path.parts[:-1]:
+                    parent /= part
+                    if parent.is_symlink():
+                        raise ValueError(f"symlink ancestor in output: {path}")
+                    if not parent.is_dir():
+                        break
+                    if path in generated:
+                        repair_directory(parent)
                 if path in generated and os.path.lexists(old):
                     discard(old)
             discard(source)

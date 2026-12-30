@@ -70,6 +70,13 @@ def main():
         run("exec", "--output", "bad", "--report", "ok", "--", "sh", "-c", "touch ok; ln -s /missing bad", code=1)
         missing = json.loads(run("exec", *flags, "--json", "--", "touch", "optional", code=1))
         assert not missing["outputs"] and Path(missing["reports"][0]).is_file()
+        # Repair just the path to old products and reports in preserved trees.
+        protected = ("exec", "--output", "target/out/app", "--preserve", "app/cache", "--report", "cache/log/info")
+        run(*protected, "--", "sh", "-ec",
+            "mkdir -p target/out cache/log cache/other; touch target/out/app cache/log/info; "
+            "chmod 555 target/out cache/log cache/other")
+        run(*protected, "--", "sh", "-ec",
+            "test ! -e target/out/app; test ! -e cache/log/info; test ! -w cache/other; touch target/out/app")
         # Old files in preserved directories must not be mistaken for current reports.
         opts = ("exec", "--json", "--preserve", "app/cache", "--report", "cache/report")
         run(*opts, "--", "sh", "-c", "mkdir -p cache; touch cache/report")
