@@ -2,7 +2,7 @@
 
 Run Git worktree commands on another Mac over SSH. Independent jobs run in parallel, including jobs from the same worktree. Each job gets exclusive use of a cached workspace. Inputs are frozen locally before upload, so you can keep editing, disconnect after acceptance, or collect outputs later.
 
-![A client Mac sends frozen inputs over SSH. The worker runs jobs in separate workspaces, queues jobs that need the same named lock, and returns logs and outputs](docs/assets/overview.svg)
+![Two jobs from one worktree run in parallel in separate cached workspaces on a worker Mac. Results return by job ID.](docs/assets/overview.svg)
 
 ## Quick start
 
@@ -118,10 +118,6 @@ Update the worker with `outload setup` (including your usual policy options) bef
 - **Shared resources.** Use `outload exec --lock simulator -- make test-ios` when a job needs exclusive access. The same name serializes all participating jobs on this worker account across repositories. Other jobs can pass a lock waiter. A lock does not select a workspace or transfer files. Ports, external services and files outside the workspace may still conflict. Prefer dynamic ports.
 - **Admission.** Even the first job waits when free disk space is below `--min-free-gib` (default 5) or macOS memory pressure is elevated or unreadable (unless configured with `--no-pause-on-memory-pressure`). Up to three jobs can start together. With at least three still running, the worker spaces additional starts by two seconds. There is no fixed concurrency limit. Running commands are never stopped by these checks.
 - **Observation.** `outload status --json` and `outload context --live --json` expose host CPU usage (a short sample, null if unavailable), memory pressure, disk space and active jobs. CPU usage is advisory. The scheduler records the latest wait reason (`lock`, `disk`, `memory`, `pacing`, or `dispatch` before its first decision). Use `stats --project` for historical queue time, wall time and CPU measurements. `measured_cpu` uses 100 units per busy core. Reduce concurrency inside commands if tests time out under contention.
-
-#### Upgrading from CPU reservations
-
-Drain the old queue, update both ends with `outload setup HOST` using your retention and disk settings, and remove `cpu` from personal profiles. Remove `--cpu`, `--cpu-budget`, `--max-load` and `--lane` from scripts. Use `--lock NAME` only for resources that require mutual exclusion. The one-time database upgrade keeps completed jobs and their measurements. Old working directories expire through normal GC. New pools start cold.
 
 ### Outputs and macOS sessions
 
