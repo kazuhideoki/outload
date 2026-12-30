@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 486" width="960" height="486" role="img" aria-labelledby="title desc">
   <title id="title">How outload works</title>
-  <desc id="desc">A client Mac freezes Git worktree inputs and sends them over SSH to a worker Mac. Jobs across repositories and linked worktrees share one CPU budget; a job that does not fit waits in the queue and starts when CPU frees up. Each worktree (or named lane) reuses its own cached workspace, and logs and outputs return to the client while you keep editing.</desc>
+  <desc id="desc">A client Mac freezes Git worktree inputs and sends them over SSH to a worker Mac. Independent jobs run in parallel with separate cached workspaces. Two tests request the same simulator lock, so the second waits until the first releases it. Logs and outputs return to the client.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e2e8f0; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -31,22 +31,15 @@
     #keep { animation-name: keep; }
     @keyframes keep { 0%,17% { opacity: 0 } 19%,95% { opacity: 1 } 98%,100% { opacity: 0 } }
 
-    /* 2. shared CPU budget */
-    #segA { animation-name: segA; } #segB { animation-name: segB; } #segC { animation-name: segC; }
-    @keyframes segA { 0%,11% { opacity: 0; transform: scaleX(0) } 13%,57% { opacity: 1; transform: scaleX(1) } 59%,100% { opacity: 0; transform: scaleX(1) } }
-    @keyframes segB { 0%,13% { opacity: 0; transform: scaleX(0) } 15%,37% { opacity: 1; transform: scaleX(1) } 39%,100% { opacity: 0; transform: scaleX(1) } }
-    @keyframes segC { 0%,42% { opacity: 0; transform: translateX(0) scaleX(0) } 45%,57% { opacity: 1; transform: translateX(0) scaleX(1) } 60%,71% { opacity: 1; transform: translateX(-202px) scaleX(1) } 73%,100% { opacity: 0; transform: translateX(-202px) scaleX(1) } }
-    #u0 { animation-name: u0; } #u400 { animation-name: u400; } #u600 { animation-name: u600; } #u700 { animation-name: u700; } #u300 { animation-name: u300; }
-    @keyframes u0 { 0%,11.9% { opacity: 1 } 12%,71.9% { opacity: 0 } 72%,100% { opacity: 1 } }
-    @keyframes u400 { 0%,11.9% { opacity: 0 } 12%,13.9% { opacity: 1 } 14%,37.9% { opacity: 0 } 38%,43.9% { opacity: 1 } 44%,100% { opacity: 0 } }
-    @keyframes u600 { 0%,13.9% { opacity: 0 } 14%,37.9% { opacity: 1 } 38%,100% { opacity: 0 } }
-    @keyframes u700 { 0%,43.9% { opacity: 0 } 44%,57.9% { opacity: 1 } 58%,100% { opacity: 0 } }
-    @keyframes u300 { 0%,57.9% { opacity: 0 } 58%,71.9% { opacity: 1 } 72%,100% { opacity: 0 } }
+    /* 2. The simulator lock is held by B and then C. A is independent. */
+    #lockB { animation-name: lockB; } #lockC { animation-name: lockC; }
+    @keyframes lockB { 0%,13% { opacity: 0 } 15%,37% { opacity: 1 } 39%,100% { opacity: 0 } }
+    @keyframes lockC { 0%,41% { opacity: 0 } 44%,71% { opacity: 1 } 73%,100% { opacity: 0 } }
     #qEmpty { animation-name: qEmpty; } #qWait { animation-name: qWait; }
     @keyframes qEmpty { 0%,15% { opacity: 1 } 16%,42% { opacity: 0 } 44%,100% { opacity: 1 } }
     @keyframes qWait { 0%,17% { opacity: 0 } 19%,39% { opacity: 1 } 41%,100% { opacity: 0 } }
 
-    /* 3. each worktree (+ optional --lane) keeps its own cached workspace */
+    /* 3. Each running job has an exclusive slot in the repository pool. */
     #idleA { animation-name: idleA; } #idleB { animation-name: idleB; } #idleC { animation-name: idleC; }
     @keyframes idleA { 0%,9% { opacity: 1 } 11%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
     @keyframes idleB { 0%,11% { opacity: 1 } 13%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
@@ -82,7 +75,7 @@
     @keyframes st3 { 0%,37% { opacity: 0 } 39%,55% { opacity: 1 } 57%,100% { opacity: 0 } }
     @keyframes st4 { 0%,55% { opacity: 0 } 57%,96% { opacity: 1 } 98%,100% { opacity: 0 } }
 
-    /* Static fallback: repo-a/feat test running, two results collected, CPU gauge at 300. */
+    /* Static fallback: repo-a/feat test running, two results collected. */
     @media (prefers-reduced-motion: reduce) { .anim, .flow { animation-play-state: paused; animation-delay: -8.2s; } }
   </style>
   <defs>
@@ -148,63 +141,58 @@
   <text x="454" y="94" class="h">Worker Mac</text>
   <text x="546" y="94" class="xs dim">does the heavy lifting</text>
 
-  <text x="424" y="124" class="xs muted">Shared CPU budget · all worktrees &amp; repos</text>
-  <rect x="424" y="132" width="400" height="16" rx="5" fill="#1e293b"/>
-  <rect id="segA" class="anim grow" x="424" y="132" width="200" height="16" rx="5" fill="#fbbf24" opacity="0"/>
-  <rect id="segB" class="anim grow" x="626" y="132" width="98" height="16" rx="5" fill="#60a5fa" opacity="0"/>
-  <rect id="segC" class="anim grow" x="626" y="132" width="148" height="16" rx="5" fill="#c084fc" opacity="0"/>
-  <g class="mono s" text-anchor="end">
-    <text id="u0" class="anim" x="878" y="145">0</text>
-    <text id="u400" class="anim" x="878" y="145" opacity="0">400</text>
-    <text id="u600" class="anim" x="878" y="145" opacity="0">600</text>
-    <text id="u700" class="anim" x="878" y="145" opacity="0">700</text>
-    <text id="u300" class="anim" x="878" y="145" opacity="0">300</text>
+  <text x="424" y="122" class="xs muted">Startup checks</text>
+  <g class="s">
+    <text x="424" y="146" class="ok">✓ Memory normal</text>
+    <text x="556" y="146" class="ok">✓ Disk available</text>
+    <text x="682" y="146" class="mono">--lock simulator</text>
+    <text id="lockB" x="912" y="146" class="anim b" text-anchor="end" opacity="0">repo-b</text>
+    <text id="lockC" x="912" y="146" class="anim c" text-anchor="end" opacity="0">repo-a/feat</text>
   </g>
-  <text x="882" y="145" class="mono s dim">/ 800</text>
 
   <text x="424" y="182" class="xs muted">Queue</text>
   <rect x="424" y="190" width="492" height="40" rx="10" fill="#0d1526" stroke="#243250" stroke-dasharray="4 4"/>
   <text id="qEmpty" class="anim xs dim" x="434" y="214">empty</text>
-  <text id="qWait" class="anim xs c" x="612" y="214" opacity="0">waits: 600 + 300 &gt; 800</text>
+  <text id="qWait" class="anim xs c" x="612" y="214" opacity="0">waiting for repo-b to release the simulator</text>
 
-  <text x="424" y="258" class="xs muted">Lanes · cached workspace per worktree (or --lane)</text>
+  <text x="424" y="258" class="xs muted">Workspace pool · each slot has a private cache</text>
   <g>
     <rect x="424" y="266" width="492" height="38" rx="10" fill="#0d1526" stroke="#243250"/>
-    <text id="idleA" class="anim mono xs dim" x="444" y="289">repo-a · idle</text>
+    <text id="idleA" class="anim mono xs dim" x="444" y="289">repo-a · slot 1</text>
     <rect x="610" y="281" width="220" height="8" rx="4" fill="#1e293b"/>
     <rect id="pA" class="anim grow" x="610" y="281" width="220" height="8" rx="4" fill="#fbbf24" opacity="0"/>
     <text id="rA" class="anim xs muted" x="906" y="289" text-anchor="end" opacity="0">running</text>
     <text id="dA" class="anim xs ok" x="906" y="289" text-anchor="end" opacity="0">done ✓</text>
 
     <rect x="424" y="312" width="492" height="38" rx="10" fill="#0d1526" stroke="#243250"/>
-    <text id="idleB" class="anim mono xs dim" x="444" y="335">repo-b · idle</text>
+    <text id="idleB" class="anim mono xs dim" x="444" y="335">repo-b · slot 1</text>
     <rect x="610" y="327" width="220" height="8" rx="4" fill="#1e293b"/>
     <rect id="pB" class="anim grow" x="610" y="327" width="220" height="8" rx="4" fill="#60a5fa" opacity="0"/>
     <text id="rB" class="anim xs muted" x="906" y="335" text-anchor="end" opacity="0">running</text>
     <text id="dB" class="anim xs ok" x="906" y="335" text-anchor="end" opacity="0">done ✓</text>
 
     <rect x="424" y="358" width="492" height="38" rx="10" fill="#0d1526" stroke="#243250"/>
-    <text id="idleC" class="anim mono xs dim" x="444" y="381">repo-a/feat · idle</text>
+    <text id="idleC" class="anim mono xs dim" x="444" y="381">repo-a · slot 2</text>
     <rect x="610" y="373" width="220" height="8" rx="4" fill="#1e293b"/>
     <rect id="pC" class="anim grow" x="610" y="373" width="220" height="8" rx="4" fill="#c084fc" opacity="0"/>
     <text id="rC" class="anim xs muted" x="906" y="381" text-anchor="end" opacity="0">running</text>
     <text id="dC" class="anim xs ok" x="906" y="381" text-anchor="end" opacity="0">done ✓</text>
   </g>
-  <text x="424" y="418" class="xs dim">Same lane runs one job at a time · other worktrees &amp; lanes run in parallel</text>
+  <text x="424" y="418" class="xs dim">Only tests sharing the simulator lock wait for each other. The build runs independently.</text>
 
   <!-- Moving job cards -->
   <g class="mono xs">
     <g id="jobA" class="anim" opacity="0">
       <rect width="162" height="26" rx="7" fill="#2a2312" stroke="#fbbf24"/>
-      <text x="10" y="17"><tspan class="a">repo-a</tspan> build · 400</text>
+      <text x="10" y="17"><tspan class="a">repo-a</tspan> build</text>
     </g>
     <g id="jobB" class="anim" opacity="0">
       <rect width="162" height="26" rx="7" fill="#132238" stroke="#60a5fa"/>
-      <text x="10" y="17"><tspan class="b">repo-b</tspan> test · 200</text>
+      <text x="10" y="17"><tspan class="b">repo-b</tspan> test</text>
     </g>
     <g id="jobC" class="anim" opacity="0">
       <rect width="162" height="26" rx="7" fill="#26183d" stroke="#c084fc"/>
-      <text x="10" y="17"><tspan class="c">repo-a/feat</tspan> test · 300</text>
+      <text x="10" y="17"><tspan class="c">repo-a/feat</tspan> test</text>
     </g>
     <g id="retB" class="anim" opacity="0">
       <rect width="70" height="20" rx="10" fill="#0f2e26" stroke="#34d399"/>
@@ -227,10 +215,10 @@
     <text x="135" y="463">1  Freeze input &amp; send</text>
     <rect x="254" y="444" width="222" height="28" rx="14" fill="#111a2e" stroke="#243250"/>
     <rect id="st2" class="anim" x="254" y="444" width="222" height="28" rx="14" fill="#1d3a66" stroke="#60a5fa" opacity="0"/>
-    <text x="365" y="463">2  Share one CPU budget</text>
+    <text x="365" y="463">2  Run independent jobs</text>
     <rect x="484" y="444" width="222" height="28" rx="14" fill="#111a2e" stroke="#243250"/>
     <rect id="st3" class="anim" x="484" y="444" width="222" height="28" rx="14" fill="#1d3a66" stroke="#60a5fa" opacity="0"/>
-    <text x="595" y="463">3  Queue starts when CPU frees</text>
+    <text x="595" y="463">3  Reuse the simulator</text>
     <rect x="714" y="444" width="222" height="28" rx="14" fill="#111a2e" stroke="#243250"/>
     <rect id="st4" class="anim" x="714" y="444" width="222" height="28" rx="14" fill="#1d3a66" stroke="#60a5fa" opacity="0"/>
     <text x="825" y="463">4  Collect logs &amp; outputs</text>

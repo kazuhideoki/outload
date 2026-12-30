@@ -175,7 +175,7 @@ def discard(path):
 
 
 def refresh(source, work, preserve=frozenset(), prefix=Path()):
-    """Mirror source into the stable lane, keeping dependency caches and unchanged mtimes."""
+    """Mirror source into the pooled workspace, keeping dependency caches and unchanged mtimes."""
     if work.is_symlink():
         raise ValueError("workspace must be a real directory")
     work.mkdir(exist_ok=True)
@@ -215,23 +215,50 @@ def db():
     with con:
         con.execute("BEGIN IMMEDIATE")
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version == 3:
-            con.execute("ALTER TABLE jobs RENAME COLUMN slots TO cpu")
-        elif version not in (0, 4) or (version == 0 and con.execute(
+        if version == 5:
+            return con
+        if version not in (0, 2, 3, 4) or (version == 0 and con.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone()):
             raise ValueError("unsupported worker database version")
-        con.execute("""CREATE TABLE IF NOT EXISTS jobs (
-            id TEXT PRIMARY KEY, digest TEXT, lane TEXT, cpu INTEGER, state TEXT,
-            submitted REAL, started REAL, finished REAL, code INTEGER, has_outputs INTEGER,
+        if version:
+            # Never replace a queue underneath a running scheduler. Old workspaces
+            # retain their last-use dates for GC but do not enter the new pool.
+            if con.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running') LIMIT 1").fetchone():
+                raise ValueError("let existing jobs finish before upgrading this worker")
+            con.execute("ALTER TABLE jobs RENAME TO old_jobs")
+            con.execute("ALTER TABLE measurements RENAME TO old_measurements")
+        con.execute("""CREATE TABLE jobs (
+            id TEXT PRIMARY KEY, digest TEXT, pool TEXT, worktree TEXT, slot TEXT, lock_name TEXT,
+            state TEXT, submitted REAL, started REAL, finished REAL, code INTEGER, has_outputs INTEGER,
             result_received REAL, released REAL, input_purged REAL, result_purged REAL,
-            input_bytes INTEGER, result_bytes INTEGER)""")
+            input_bytes INTEGER, result_bytes INTEGER, last_wait_reason TEXT)""")
         con.execute("CREATE TABLE IF NOT EXISTS host_policy (id INTEGER PRIMARY KEY, spec TEXT NOT NULL)")
-        con.execute("""CREATE TABLE IF NOT EXISTS measurements (
-            id TEXT PRIMARY KEY, project TEXT, task TEXT, requested INTEGER, cpu_seconds REAL,
-            elapsed REAL, mode TEXT, cwd TEXT, command_key TEXT, command_label TEXT, cpu_source TEXT)""")
-        con.execute("CREATE INDEX IF NOT EXISTS jobs_lane ON jobs(lane)")
-        con.execute("CREATE INDEX IF NOT EXISTS measurements_command ON measurements(command_key)")
-        con.execute("PRAGMA user_version=4")
+        con.execute("""CREATE TABLE measurements (
+            id TEXT PRIMARY KEY, project TEXT, task TEXT, cpu_seconds REAL,
+            elapsed REAL, mode TEXT, cwd TEXT, command_key TEXT, command_label TEXT)""")
+        if version:
+            for table in ("jobs", "measurements"):
+                old = {r["name"] for r in con.execute(f"PRAGMA table_info(old_{table})")}
+                fields = [r["name"] for r in con.execute(f"PRAGMA table_info({table})") if r["name"] in old]
+                source = list(fields)
+                if table == "jobs":
+                    fields.append("slot")
+                    source.append("lane")
+                con.execute(f"INSERT INTO {table} ({','.join(fields)}) SELECT {','.join(source)} FROM old_{table}")
+                con.execute(f"DROP TABLE old_{table}")
+            row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
+            if row:
+                policy = json.loads(row[0])
+                policy.pop("capacity", None)
+                policy.pop("max_load", None)
+                con.execute("UPDATE host_policy SET spec=? WHERE id=1", (json.dumps(policy),))
+        con.execute("CREATE INDEX jobs_slot ON jobs(slot)")
+        con.execute("CREATE INDEX jobs_pool ON jobs(pool,slot,started DESC)")
+        con.execute("CREATE INDEX jobs_active ON jobs(state,submitted)")
+        con.execute("CREATE UNIQUE INDEX active_slot ON jobs(slot) WHERE state='running'")
+        con.execute("CREATE UNIQUE INDEX active_lock ON jobs(lock_name) WHERE state='running'")
+        con.execute("CREATE INDEX measurements_command ON measurements(command_key)")
+        con.execute("PRAGMA user_version=5")
     return con
 
 
@@ -313,11 +340,11 @@ def real_directory(path):
     return not path.is_symlink() and path.is_dir()
 
 
-def lane_due(con, path, ttl, explicit):
+def slot_due(con, path, ttl, explicit):
     if ttl is None or not real_directory(path.parent) or not real_directory(path):
         return False
     active, last = con.execute("""SELECT MAX(state IN ('queued','running')),
-                                MAX(COALESCE(finished,started,submitted)) FROM jobs WHERE lane=?""",
+                                MAX(COALESCE(finished,started,submitted)) FROM jobs WHERE slot=?""",
                                (path.name,)).fetchone()
     if last is None and explicit:
         last = path.stat().st_mtime
@@ -362,8 +389,8 @@ def remove_retired(path, options):
     return size
 
 
-def collect_lane(con, path, policy_key, ttl, explicit, options, automatic):
-    if not re.fullmatch("[0-9a-f]{64}", path.name) or not lane_due(con, path, ttl, explicit):
+def collect_slot(con, path, policy_key, ttl, explicit, options, automatic):
+    if not re.fullmatch("[0-9a-f]{64}", path.name) or not slot_due(con, path, ttl, explicit):
         return None
     if options.get("dry_run"):
         return payload_size(path)
@@ -375,7 +402,7 @@ def collect_lane(con, path, policy_key, ttl, explicit, options, automatic):
             if not explicit:
                 row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
                 ttl = json.loads(row[0]).get(policy_key) if row else None
-            if not lane_due(con, path, ttl, explicit):
+            if not slot_due(con, path, ttl, explicit):
                 return None
             trash = ROOT / "trash"
             trash.mkdir(exist_ok=True)
@@ -390,7 +417,7 @@ def collect_lane(con, path, policy_key, ttl, explicit, options, automatic):
         return 0 if automatic else remove_retired(retired, options)
 
 
-def collect_lanes(con, policy, options, automatic, result):
+def collect_slots(con, policy, options, automatic, result):
     if not automatic:
         counts = sweep_jobs("worker", trash_entries(), lambda path: empty_trash(path, options))
         result["worker_bytes"] += counts["worker_bytes"]
@@ -406,7 +433,7 @@ def collect_lanes(con, policy, options, automatic, result):
             continue
 
         def collect(path):
-            size = collect_lane(con, path, key, ttl, explicit, options, automatic)
+            size = collect_slot(con, path, key, ttl, explicit, options, automatic)
             if size is None:
                 return 0
             result[count] += 1
@@ -443,7 +470,7 @@ def worker_gc(con, options, *, automatic=False):
                 row = con.execute("SELECT state FROM jobs WHERE id=?", (path.name,)).fetchone()
                 if not options.get("dry_run") and (not row or row["state"] in TERMINAL):
                     path.unlink(missing_ok=True)
-    collect_lanes(con, policy, options, automatic, result)
+    collect_slots(con, policy, options, automatic, result)
     return result
 
 
@@ -481,16 +508,57 @@ def wake(con):
                                  start_new_session=True, pass_fds=(lock.fileno(),))
 
 
-def can_start(policy):
-    if shutil.disk_usage(ROOT).free < policy.get("min_free_gib", 0) * 1024**3:
-        return False
-    if policy.get("max_load") and os.getloadavg()[0] > policy["max_load"]:
-        return False
-    if policy.get("pause_on_memory_pressure"):
-        pressure = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
-                                  capture_output=True, text=True)
-        return pressure.returncode == 0 and pressure.stdout.strip() == "1"
-    return True
+def memory_pressure():
+    if sys.platform != "darwin":
+        return None
+    try:
+        level = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                                        text=True, stderr=subprocess.DEVNULL, timeout=2).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return {"1": "normal", "2": "warning", "4": "critical"}.get(level, "unknown")
+
+
+def resources(policy):
+    free = shutil.disk_usage(ROOT).free
+    minimum = policy.get("min_free_gib", 0)
+    pressure = memory_pressure()
+    blocked = None
+    if free < minimum * 1024**3:
+        blocked = "disk"
+    elif policy.get("pause_on_memory_pressure") and pressure != "normal":
+        blocked = "memory"
+    return dict(free_bytes=free, min_free_gib=minimum, memory_pressure=pressure, blocked_by=blocked)
+
+
+# Let small groups start together. During a sustained burst, poll pressure
+# between starts, without limiting the number of long-lived jobs.
+START_BURST = 3
+START_INTERVAL = 2.0
+
+
+def pacing_delay(starts, now):
+    if len(starts) < START_BURST:
+        return 0
+    return max(0, min(START_INTERVAL, max(starts) + START_INTERVAL - now))
+
+
+def choose_slot(con, pool, worktree):
+    # Only dispatch assigns slots, under the same write lock as GC. Use the
+    # last occupant for affinity. An expired directory is a cold fallback.
+    rows = con.execute("""WITH latest AS (
+        SELECT slot, worktree, started, state,
+               row_number() OVER (PARTITION BY slot ORDER BY (state='running') DESC, started DESC, rowid DESC) AS n
+        FROM jobs WHERE pool=? AND slot IS NOT NULL)
+        SELECT slot FROM latest WHERE n=1 AND state!='running'
+        ORDER BY (worktree=?) DESC, started DESC, slot""", (pool, worktree))
+    cold = None
+    for row in rows:
+        slot = row["slot"]
+        if real_directory(ROOT / "workspaces" / slot) or real_directory(ROOT / "cache" / slot):
+            return slot
+        cold = cold or slot
+    return cold or os.urandom(32).hex()
 
 
 def dispatch(con, scheduler_fd):
@@ -512,20 +580,19 @@ def dispatch(con, scheduler_fd):
         if not queued:
             return True
         policy = json.loads(con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()[0])
-        capacity = policy["capacity"]
-        available = capacity - sum(row["cpu"] for row in running)
-        lanes = {row["lane"] for row in running}
+        blocked = resources(policy)["blocked_by"]
+        starts = [row["started"] for row in running]
+        held = {row["lock_name"] for row in running if row["lock_name"]}
         for row in queued:
-            reservation = min(capacity, row["cpu"])
-            if row["lane"] in lanes:
+            name = row["lock_name"]
+            reason = "lock" if name in held else blocked
+            if not reason and pacing_delay(starts, time.time()):
+                reason = "pacing"
+            if reason:
+                if row["last_wait_reason"] != reason:
+                    con.execute("UPDATE jobs SET last_wait_reason=? WHERE id=?", (reason, row["id"]))
                 continue
-            if reservation > available:
-                # After 30 seconds, reserve upcoming capacity for the oldest blocked job.
-                if time.time() - row["submitted"] >= 30:
-                    break
-                continue
-            if lanes and not can_start(policy):
-                break
+            slot = choose_slot(con, row["pool"], row["worktree"])
             jid = row["id"]
             with (jobdir(jid) / "runner.lock").open("a") as lock:
                 if not try_lock(lock):
@@ -534,10 +601,11 @@ def dispatch(con, scheduler_fd):
                     subprocess.Popen([sys.executable, SCRIPT, "_run", jid, str(lock.fileno())],
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                      start_new_session=True, pass_fds=(lock.fileno(),))
-            con.execute("UPDATE jobs SET state='running',cpu=?,started=? WHERE id=?",
-                        (reservation, time.time(), jid))
-            available -= reservation
-            lanes.add(row["lane"])
+            started = time.time()
+            con.execute("UPDATE jobs SET state='running',slot=?,started=? WHERE id=?", (slot, started, jid))
+            starts.append(started)
+            if name:
+                held.add(name)
         return True
 
 
@@ -595,7 +663,7 @@ def execute_command(directory, command, env, cwd, *, supervisor=None, lockfd=Non
                 pass
     finally:
         # A shell can exit before a server it started. The group must be
-        # stopped before the next job reuses the lane, even on success.
+        # stopped before the next job reuses the slot, even on success.
         try:
             terminate_group(proc.pid)
         finally:
@@ -608,14 +676,14 @@ def execute_command(directory, command, env, cwd, *, supervisor=None, lockfd=Non
 def session_command(config_path):
     directory = config_path.parent
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    with config_path.open() as supervisor, (directory / "runner.lock").open("a") as lane:
-        fcntl.flock(lane, fcntl.LOCK_SH)
+    with config_path.open() as supervisor, (directory / "runner.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_SH)
         if try_lock(supervisor):
             return
         config = json.load(supervisor)
         try:
             result = execute_command(directory, config["command"], dict(os.environ) | config["env"],
-                                     config["cwd"], supervisor=supervisor, lockfd=lane.fileno(),
+                                     config["cwd"], supervisor=supervisor, lockfd=lease.fileno(),
                                      secret_names=config.get("secrets", []))
         except Exception as error:
             print(f"outload: {error}", file=sys.stderr, flush=True)
@@ -811,12 +879,14 @@ def run_job(jid, lockfd):
         if state(con, jid)["state"] != "running":
             return
         # The session runner and its child share this lease. Only an exclusive
-        # lock lets dispatch declare the lane idle after a supervisor failure.
+        # lock lets dispatch declare the slot idle after a supervisor failure.
         fcntl.flock(lockfd, fcntl.LOCK_SH)
     code = 1
     result_bytes = None
     try:
-        cache = ROOT / "cache" / state(con, jid)["lane"]
+        cache = ROOT / "cache" / state(con, jid)["slot"]
+        if cache.is_symlink():
+            raise ValueError("cache must be a real directory")
         cache.mkdir(parents=True, exist_ok=True)
         work = ROOT / "workspaces" / cache.name
         work.parent.mkdir(exist_ok=True)
@@ -908,20 +978,10 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def cpu_request(con, spec):
-    explicit = spec.get("cpu_explicit")
-    if explicit is False and spec.get("command_key"):
-        rows = con.execute("""SELECT 100.0*m.cpu_seconds/m.elapsed
-            FROM measurements m JOIN jobs j USING(id)
-            WHERE m.command_key=? AND j.state='succeeded' AND m.cpu_seconds IS NOT NULL AND m.elapsed>0
-            ORDER BY j.submitted DESC,j.id LIMIT 5""", (spec["command_key"],))
-        samples = [row[0] for row in rows]
-        if samples:
-            return max(1, int(statistics.median(samples) + 0.5)), "auto"
-        return 100, "default"
-    cpu = spec["cpu"]
-    source = None if explicit is None else ("explicit" if explicit else "default")
-    return positive(cpu), source
+def lock_name(name):
+    if name is not None and (not isinstance(name, str) or not re.fullmatch(r"[\w.:/-]{1,128}", name)):
+        raise ValueError("expected a lock name of 1-128 letters, digits or _ . : / -")
+    return name
 
 
 def accept(con, jid, secrets=None, expected_digest=None):
@@ -948,20 +1008,20 @@ def accept(con, jid, secrets=None, expected_digest=None):
                 return
             if not con.execute("SELECT 1 FROM host_policy WHERE id=1").fetchone():
                 raise ValueError("run setup on this worker first")
+            if not all(isinstance(spec.get(k), str) and re.fullmatch("[0-9a-f]{64}", spec[k])
+                       for k in ("pool", "worktree")):
+                raise ValueError("expected a pooled workspace request; update the client")
             target = directory / "input.zip"
             target.unlink(missing_ok=True)  # Recover a pre-commit upload after a crash.
             os.link(path, target)
-            cpu, source = cpu_request(con, spec)
             con.execute("""INSERT INTO measurements
-                (id,project,task,requested,mode,cwd,command_key,command_label,cpu_source)
-                VALUES(?,?,?,?,?,?,?,?,?)""",
-                (jid, spec["project"], spec["task"], cpu,
-                 spec["mode"], spec["cwd"], spec.get("command_key"),
-                 command_label(spec["command"]), source))
-            con.execute("""INSERT INTO jobs(id,digest,lane,cpu,state,submitted,has_outputs,input_bytes)
-                        VALUES(?,?,?,?,'queued',?,?,?)""",
-                        (jid, checksum, spec["lane"], cpu, time.time(), bool(spec.get("outputs") or spec.get("reports")),
-                         path.stat().st_size))
+                (id,project,task,mode,cwd,command_key,command_label) VALUES(?,?,?,?,?,?,?)""",
+                (jid, spec["project"], spec["task"], spec["mode"], spec["cwd"],
+                 spec.get("command_key"), command_label(spec["command"])))
+            con.execute("""INSERT INTO jobs(id,digest,pool,worktree,lock_name,state,submitted,has_outputs,input_bytes)
+                        VALUES(?,?,?,?,?,'queued',?,?,?)""",
+                        (jid, checksum, spec["pool"], spec["worktree"], lock_name(spec.get("lock_name")),
+                         time.time(), bool(spec.get("outputs") or spec.get("reports")), path.stat().st_size))
             if secrets:
                 private = secret_path(directory)
                 private.parent.mkdir(mode=0o700, exist_ok=True)
@@ -1122,15 +1182,73 @@ def log_size(jid):
         return 0
 
 
-def forecast(con, request):
+def cpu_ticks():
+    if sys.platform == "darwin":
+        # Mach HOST_CPU_LOAD_INFO yields 32-bit user, system, idle and nice ticks.
+        import ctypes
+        lib = ctypes.CDLL(None)
+        ticks = (ctypes.c_uint * 4)()
+        count = ctypes.c_uint(len(ticks))
+        if lib.host_statistics(lib.mach_host_self(), 3, ticks, ctypes.byref(count)) or count.value != len(ticks):
+            return None
+        return tuple(ticks)
+    if sys.platform.startswith("linux"):
+        with open("/proc/stat") as f:
+            user, nice, system, idle, wait, irq, softirq, steal = map(int, f.readline().split()[1:9])
+        return user, system + irq + softirq + steal, idle + wait, nice
+
+
+def cpu_busy_percent():
+    try:
+        start = cpu_ticks()
+        if start:
+            time.sleep(0.2)
+            end = cpu_ticks()
+            if end:
+                delta = [(b - a) % 2**32 for a, b in zip(start, end)]
+                if sum(delta):
+                    return round(100 * (1 - delta[2] / sum(delta)), 1)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
+def worker_policy(con):
     row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
     if not row:
         raise ValueError("worker is not configured")
-    capacity = json.loads(row[0])["capacity"]
-    reserved, queued, busy = con.execute("""SELECT
-        coalesce(sum(CASE WHEN state='running' THEN cpu ELSE 0 END),0),
-        count(CASE WHEN state='queued' THEN 1 END), count(CASE WHEN lane=? THEN 1 END)
-        FROM jobs WHERE state IN ('running','queued')""", (request.get("lane"),)).fetchone()
+    return json.loads(row[0])
+
+
+def live_status(con, policy):
+    # Never hold a queue transaction while taking a CPU sample.
+    busy = cpu_busy_percent()
+    metrics = resources(policy)
+    jobs = list(map(dict, con.execute("""SELECT j.id, project, command_label, state, submitted,
+        started, slot, lock_name, last_wait_reason FROM jobs j JOIN measurements USING(id)
+        WHERE state IN ('running','queued') ORDER BY submitted,j.rowid""")))
+    now = time.time()
+    starts = [j["started"] for j in jobs if j["state"] == "running"]
+    for job in jobs:
+        queued = job["state"] == "queued"
+        job["queue_seconds"] = (job["started"] or now) - job["submitted"]
+        job["running_seconds"] = None if queued else now - job["started"]
+        job["wait_reason"] = (job["last_wait_reason"] or "dispatch") if queued else None
+    return dict(logical_cpus=os.cpu_count(), cpu_busy_percent=busy, **metrics,
+                running_jobs=len(starts), queued_jobs=len(jobs)-len(starts),
+                pacing_seconds=round(pacing_delay(starts, now), 2), jobs=jobs)
+
+
+def forecast(con, request, *, live=False):
+    policy = worker_policy(con)
+    if not request.get("pool"):
+        raise ValueError("update the outload client for parallel workspaces")
+    if live:
+        worker = live_status(con, policy)
+    else:
+        counts = dict(con.execute("""SELECT state, count(*) FROM jobs
+            WHERE state IN ('running','queued') GROUP BY state"""))
+        worker = dict(running_jobs=counts.get("running", 0), queued_jobs=counts.get("queued", 0))
     rows = con.execute("""SELECT id,elapsed,cpu_seconds,result_bytes FROM jobs JOIN measurements USING(id)
         WHERE command_key=? AND has_outputs=? AND state='succeeded'
         ORDER BY submitted DESC LIMIT 5""", (request.get("command_key"), request["has_outputs"])).fetchall()
@@ -1142,9 +1260,8 @@ def forecast(con, request):
     history = dict(samples=len(rows), elapsed_seconds=median(r[1] for r in rows),
                    average_cores=median(r[2]/r[1] for r in rows if r[1] and r[2] is not None),
                    result_bytes=median(r[3] for r in rows), log_bytes=median(log_size(r[0]) for r in rows))
-    return dict(ssh_connection=os.getenv("SSH_CONNECTION"), history=history, features=FEATURES,
-                worker=dict(capacity=capacity, cpu_available=max(0, capacity-reserved),
-                            queued_jobs=queued, lane_busy=bool(busy)))
+    return dict(ssh_connection=os.getenv("SSH_CONNECTION"), history=history,
+                features=["pool", *FEATURES], worker=worker)
 
 
 def artifact_state(info):
@@ -1358,9 +1475,14 @@ def download(host, jid, direction, target, transfers):
 
 def worker(action, arg):
     con = db()
+    if action == "upgrade":
+        return
+    if action == "live":
+        wake(con)
+        print(json.dumps(live_status(con, worker_policy(con))))
+        return
     if action == "setup":
         policy = json.loads(arg)
-        policy["capacity"] = policy.get("capacity") or 100 * (os.cpu_count() or 1)
         if policy["pause_on_memory_pressure"] is None:
             policy["pause_on_memory_pressure"] = sys.platform == "darwin"
         shell = os.environ.get("SHELL", "/bin/sh")
@@ -1368,11 +1490,10 @@ def worker(action, arg):
         if not paths or not paths[-1].strip():
             raise ValueError("worker login shell returned an empty PATH")
         policy["path"] = paths[-1]
-        if policy.get("pause_on_memory_pressure"):
-            subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], check=True, stdout=subprocess.DEVNULL)
+        if policy.get("pause_on_memory_pressure") and memory_pressure() in (None, "unknown"):
+            raise ValueError("cannot read macOS memory pressure")
         with con:
             con.execute("BEGIN IMMEDIATE")
-            positive(policy["capacity"])
             con.execute("INSERT OR REPLACE INTO host_policy VALUES(1,?)", (json.dumps(policy),))
         wake(con)
         return
@@ -1380,11 +1501,9 @@ def worker(action, arg):
         print(json.dumps(dict(ssh_connection=os.getenv("SSH_CONNECTION"))))
         return
     if action == "probe":
-        row = con.execute("SELECT spec FROM host_policy WHERE id=1").fetchone()
-        if not row:
-            raise ValueError("worker is not configured")
+        worker_policy(con)
         domain = login_domain()
-        info = dict(ssh_connection=os.getenv("SSH_CONNECTION"), cpu_budget=json.loads(row[0])["capacity"],
+        info = dict(ssh_connection=os.getenv("SSH_CONNECTION"), logical_cpus=os.cpu_count(),
                     login_session=bool(domain))
         if sys.platform == "darwin":
             with tempfile.TemporaryDirectory(prefix="outload-probe-") as tmp:
@@ -1407,7 +1526,7 @@ def worker(action, arg):
         return
     if action in {"submit-command-v2", "preflight"}:
         request = json.loads(arg)
-        details = forecast(con, request)
+        details = forecast(con, request, live=action == "preflight")
         if action == "preflight":
             print(json.dumps(details))
             return
@@ -1452,17 +1571,18 @@ def worker(action, arg):
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
         successful = "WHERE " + " AND ".join([*clauses, "state='succeeded'"])
         rows = con.execute(f"""SELECT project,task,command_key,command_label,COUNT(cpu_seconds) AS samples,
-            AVG(elapsed) AS mean_elapsed, ROUND(AVG(100.0*cpu_seconds/elapsed),1) AS mean_cpu,
+            AVG(elapsed) AS mean_elapsed, AVG(started-submitted) AS mean_queue_seconds,
+            ROUND(AVG(cpu_seconds/elapsed),2) AS mean_cores, ROUND(AVG(100.0*cpu_seconds/elapsed),1) AS mean_cpu,
             ROUND(MAX(100.0*cpu_seconds/elapsed),1) AS max_cpu
             FROM measurements JOIN jobs USING(id) {successful}
             GROUP BY project,task,command_key,command_label ORDER BY project,task,command_key,command_label""", params)
-        history = con.execute(f"""SELECT m.id,project,task,mode,cwd,command_key,command_label,cpu_source,
-            requested AS requested_cpu,CASE WHEN started IS NOT NULL THEN cpu END AS reserved_cpu,
-            state,finished,COALESCE(started,finished)-submitted AS queue_seconds,
+        history = con.execute(f"""SELECT m.id,project,task,mode,cwd,command_key,command_label,
+            slot,lock_name,last_wait_reason,submitted,started,
+            state,finished,COALESCE(started,finished,?)-submitted AS queue_seconds,
             finished-started AS worker_seconds,input_bytes,result_bytes,
             cpu_seconds,elapsed,ROUND(100.0*cpu_seconds/elapsed,1) AS measured_cpu
             FROM measurements m JOIN jobs j ON j.id=m.id {where} ORDER BY submitted DESC,j.id LIMIT ?""",
-            [*params, positive(query.get("limit", 100))])
+            [time.time(), *params, positive(query.get("limit", 100))])
         print(json.dumps(dict(summary=list(map(dict, rows)), recent=list(map(dict, history)))))
         return
     if action in {"gc", "gc-prune"}:
@@ -1492,11 +1612,7 @@ def worker(action, arg):
         info.update(log_bytes=log_size(arg), expires_at=result_expiry(con, info), artifacts=artifact_state(info))
         if action == "submit-command":
             info["ssh_connection"] = os.getenv("SSH_CONNECTION")
-        measurement = con.execute("SELECT requested AS requested_cpu,cpu_source FROM measurements WHERE id=?",
-                                  (arg,)).fetchone()
-        if measurement:
-            info.update(measurement)
-        info["reserved_cpu"] = info["cpu"] if info["started"] is not None else None
+        info["wait_reason"] = (info["last_wait_reason"] or "dispatch") if info["state"] == "queued" else None
         print(json.dumps(info))
     elif action in {"ack", "release"}:
         if info["state"] not in TERMINAL:
@@ -1557,7 +1673,7 @@ def connection_from_reply(host, reply):
 
 def request_info(receipt, jid):
     return json.dumps(dict(id=jid, command_key=receipt.get("command_key"),
-                           lane=receipt.get("lane"), has_outputs=receipt["has_outputs"],
+                           pool=receipt.get("pool"), has_outputs=receipt["has_outputs"],
                            input_sha256=receipt.get("input_sha256")))
 
 
@@ -1767,13 +1883,11 @@ def resolve_project(root, common, profile):
     if not isinstance(profiles, dict):
         raise ValueError("expected a profiles table")
     for name, settings in profiles.items():
-        check_keys(settings, {*paths, "cwd", "cpu", "reports", "helpers", "secrets", "require_login_session"}, f"profile {name}")
+        check_keys(settings, {*paths, "cwd", "reports", "helpers", "secrets", "require_login_session"}, f"profile {name}")
         for key in paths:
             strings(settings.get(key, []))
         if settings.get("cwd", ".") != ".":
             rel(settings["cwd"])
-        if "cpu" in settings:
-            positive(settings["cpu"])
         if type(settings.get("require_login_session", False)) is not bool:
             raise ValueError("require_login_session must be a boolean")
         for key in ("reports", "helpers"):
@@ -1790,6 +1904,47 @@ def resolve_project(root, common, profile):
                 profiles=profiles, profile=profile, effective=effective)
 
 
+def fetch_status(host):
+    if not host:
+        raise ValueError("register a default worker or pass --host")
+    return json.loads(call(host, "live", "", stdout=subprocess.PIPE).stdout)
+
+
+def print_status(info):
+    busy = info["cpu_busy_percent"]
+    percent = "unknown" if busy is None else f"{busy:.1f}% busy"
+    print(f"CPU: {info['logical_cpus']} logical, {percent}   Memory pressure: {info['memory_pressure'] or 'unknown'}"
+          f"   Disk: {info['free_bytes'] / 1024**3:.1f} GiB free (minimum {info['min_free_gib']} GiB)")
+    print(f"Running: {info['running_jobs']}   Queued: {info['queued_jobs']}")
+    if info["blocked_by"]:
+        print(f"New starts paused: {info['blocked_by']}")
+    elif info["pacing_seconds"]:
+        print(f"Next start in {info['pacing_seconds']:.1f}s at current concurrency")
+    for job in info["jobs"]:
+        state = job["state"]
+        if job["wait_reason"]:
+            state += "/" + job["wait_reason"]
+        elapsed = job["queue_seconds"] if job["state"] == "queued" else job["running_seconds"]
+        label = job["command_label"] or "-"
+        lock = f"  lock={job['lock_name']}" if job["lock_name"] else ""
+        print(f"  {job['id']}  {state:16} {elapsed:6.1f}s  {job['project']}  {label}{lock}")
+
+
+EXECUTION_GUIDE = """- Follow the repository's worker requirements. From the intended directory, run its usual command:
+  outload exec [OPTIONS] -- COMMAND [ARGS...]
+- Check outload status or outload context --live for actual CPU, memory, disk and waits.
+  Submit independent checks together before waiting: outload submit [OPTIONS] -- COMMAND [ARGS...]
+  Each gets an isolated workspace automatically. Wait for prerequisites before submitting dependents.
+  Use --lock NAME only for a shared resource such as a fixed port, across all repositories.
+  Caches may be cold. Keep build and test in one job if the test needs that build.
+- Select a profile with -P NAME. Paths for --output (required on success) and --report
+  (optional, even on failure) are relative to the current directory.
+- Receive the files before installing or launching on the requested device. Check there
+  before overwriting anything. Keep interactive checks and physical device operations there.
+- If submission is uncertain, use outload resume ID. For accepted jobs, use outload wait ID,
+  outload logs ID or outload receive ID. See outload exec --help for options."""
+
+
 def show_context(args):
     base = Path.cwd().resolve()
     root, common = repository_context(base, require_git=True)
@@ -1798,12 +1953,16 @@ def show_context(args):
     guide = directory / "guide.md"
     default = ROOT / "default-host.json"
     data.update(cwd=base.relative_to(root).as_posix(), helpers=helper_names(directory),
-                guide=guide.read_text() if guide.is_file() else "",
-                host=read(default) if default.exists() else None)
+                guide=guide.read_text() if guide.is_file() else "", execution_guide=EXECUTION_GUIDE,
+                host=args.host or (read(default) if default.exists() else None))
+    if args.live:
+        data["worker"] = fetch_status(data["host"])
     if args.json:
         print(json.dumps(data))
         return
     print(f"Project: {data['project']} ({root})\nDirectory: {data['cwd']}\nWorker: {data['host'] or 'use --host'}")
+    if args.live:
+        print_status(data["worker"])
     print(f"Personal settings: {directory}")
     if not directory.exists():
         print("No personal setup required.")
@@ -1812,16 +1971,7 @@ def show_context(args):
         print(f"  -P {name}: {json.dumps(settings, ensure_ascii=False)}")
     if data["helpers"]:
         print("Available helpers:", ", ".join(data["helpers"]))
-    print("""
-Execution guide:
-- Follow the repository's worker requirements. From the intended directory, run its usual command:
-  outload exec [OPTIONS] -- COMMAND [ARGS...]
-- Select a profile with -P NAME. Paths for --output (required on success) and --report
-  (optional, even on failure) are relative to the current directory.
-- Receive the files before installing or launching on the requested device. Check there
-  before overwriting anything. Keep interactive checks and physical device operations there.
-- If submission is uncertain, use outload resume ID. For accepted jobs, use outload wait ID,
-  outload logs ID or outload receive ID. See outload exec --help for options.""")
+    print("\nExecution guide:\n" + EXECUTION_GUIDE)
     if data["guide"]:
         print("\nPersonal guide:\n" + data["guide"])
 
@@ -1927,7 +2077,6 @@ def snapshot(args, d):
     if helpers and not set(helpers).issubset(helper_names(directory)):
         raise ValueError("unknown helper; see outload context")
     command = args.command
-    lane = args.lane
     task_name = f"exec[{cwd}]: {command_label(command)}"[:200]
     outputs = strings(args.output)
     reports = settings.get("reports", []) + args.report
@@ -1942,19 +2091,15 @@ def snapshot(args, d):
         check_destination(Path(args.dest).absolute())
     if not command:
         raise ValueError("empty command")
-    if not isinstance(lane, str) or not lane:
-        raise ValueError("expected nonempty lane")
-    identity = json.dumps([os.uname().nodename, str(base), lane])
-    key = json.dumps([os.uname().nodename, str(common), cwd, command])
-    cpu = args.cpu if args.cpu is not None else settings.get("cpu")
-    explicit = cpu is not None
-    metadata = dict(mode="exec", cwd=cwd,
-                    command_key=hashlib.sha256(key.encode()).hexdigest(), command_label=command_label(command),
-                    cpu_explicit=explicit, lane_name=lane, profile=args.profile)
+
+    def identity(*parts):
+        return hashlib.sha256(json.dumps([os.uname().nodename, *parts]).encode()).hexdigest()
+
+    metadata = dict(mode="exec", cwd=cwd, command_key=identity(str(common), cwd, command),
+                    command_label=command_label(command), profile=args.profile,
+                    pool=identity(str(common)), worktree=identity(str(base)), lock_name=lock_name(args.lock))
     task = dict(command=command, outputs=outputs, reports=reports, helpers=helpers,
-                cpu=positive(cpu) if explicit else 100,
-                project=context["project"], task=task_name,
-                lane=hashlib.sha256(identity.encode()).hexdigest(), **metadata)
+                project=context["project"], task=task_name, **metadata)
     preserve = settings["preserve"] + args.preserve
     for name in preserve:
         if any(part in {".git", ".outload"} for part in rel(name).parts):
@@ -1991,16 +2136,15 @@ def snapshot(args, d):
     if args.dry_run:
         preview = []
         pack_inputs(None, preview)
-        print(json.dumps(task | dict(env=list(task["env"]), dry_run=True, root=str(base), lane=lane,
+        print(json.dumps(task | dict(env=list(task["env"]), dry_run=True, root=str(base),
                          exclude=exclude, files=preview, file_count=len(preview),
                          total_bytes=sum((base / name).lstat().st_size for name in preview))))
         return
     with zipfile.ZipFile(d / "input.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("task.json", json.dumps(task))
         pack_inputs(z)
-    requires = [name for name in FEATURES if task[name]]
-    metadata.update(lane=task["lane"], project=task["project"], task=task_name, requested_cpu=task["cpu"],
-                    cpu_source="explicit" if explicit else "default")
+    requires = ["pool"] + [name for name in FEATURES if task[name]]
+    metadata.update(project=task["project"], task=task_name)
     save(d / "receipt.json", dict(host=args.host, has_outputs=bool(output_paths), outputs=outputs, reports=reports,
                                   requires=requires, secrets=task["secrets"], input_sha256=digest(d / "input.zip"),
                                   prepare_seconds=time.monotonic()-start,
@@ -2009,7 +2153,7 @@ def snapshot(args, d):
     if getattr(args, "preflight", False):
         return
     if args.action == "exec":
-        print(f"outload: job {d.name} (host={args.host}, lane={lane}, cwd={cwd})", file=sys.stderr, flush=True)
+        print(f"outload: job {d.name} (host={args.host}, cwd={cwd})", file=sys.stderr, flush=True)
     else:
         print(d.name, flush=True)
 
@@ -2099,6 +2243,15 @@ def client(args):
             result.update(client_gc(options))
         print(json.dumps(result | {"dry_run": args.dry_run}))
         return int(bool(result.get("client_errors") or result.get("worker_errors")))
+    if args.action == "status" and not args.job:
+        host = args.host or (read(default) if default.exists() else None)
+        info = fetch_status(host)
+        if args.json:
+            print(json.dumps(dict(host=host, **info)))
+        else:
+            print(f"Worker: {host}")
+            print_status(info)
+        return
     if args.action != "probe":
         periodic("client", lambda: client_gc({}))
     if args.action == "register":
@@ -2120,10 +2273,7 @@ def client(args):
     if args.action == "stats":
         return show_stats(args)
     if args.action == "setup":
-        capacity = args.cpu_budget
-        if capacity is not None:
-            positive(capacity)
-        if min(args.min_free_gib, args.max_load) < 0:
+        if args.min_free_gib < 0:
             raise ValueError("resource thresholds must be nonnegative")
         if args.host != "local":
             # Keep login-shell startup output out of the binary transfer protocol.
@@ -2134,15 +2284,16 @@ def client(args):
                 'tmp=$(mktemp .outload/bin/install.XXXXXXXX); '
                 """trap 'rm -f "$tmp" "$tmp.py"' EXIT; """
                 'cat > "$tmp"; "$py" "$tmp" --help >/dev/null; '
+                '"$py" "$tmp" _worker upgrade ""; '
                 'ln -s "$py" "$tmp.py"; mv -f "$tmp.py" .outload/bin/python; '
                 'mv "$tmp" .outload/bin/outload'
             )
             with SCRIPT.open("rb") as src:
                 channel(args.host, install, stdin=src)
-        policy = dict(capacity=capacity, workspace_ttl=args.workspace_ttl or None,
+        policy = dict(workspace_ttl=args.workspace_ttl or None,
                       cache_ttl=args.cache_ttl or None, received_ttl=args.received_ttl or None,
                       unreceived_ttl=args.unreceived_ttl or None, min_free_gib=args.min_free_gib,
-                      max_load=args.max_load, pause_on_memory_pressure=args.pause_on_memory_pressure)
+                      pause_on_memory_pressure=args.pause_on_memory_pressure)
         call(args.host, "setup", json.dumps(policy))
         return
     if getattr(args, "preflight", False):
@@ -2357,9 +2508,6 @@ def client_job(args, jid, d):
                                                                        route=transfers.report["route"])))
     else:
         info = poll_job(host, jid, wait=args.action == "wait")
-        for field in ("requested_cpu", "cpu_source"):
-            if field in info:
-                receipt.pop(field, None)
         info.update(receipt, received=(d / "received.json").exists())
         if (d / "transfer.json").exists():
             info.update(read(d / "transfer.json"))
@@ -2393,11 +2541,11 @@ def main():
     context = commands.add_parser("context", help="show personal settings, profiles, helpers and guide offline")
     context.add_argument("-P", "--profile", help="resolve one personal profile")
     context.add_argument("--json", action="store_true")
-    setup = commands.add_parser("setup", help="install the worker and set its shared capacity")
+    context.add_argument("--live", action="store_true", help="also query worker resources and active jobs")
+    context.add_argument("--host", help="worker alias for --live")
+    setup = commands.add_parser("setup", help="install the worker and configure startup guards and retention")
     setup.add_argument("host")
-    setup.add_argument("--cpu-budget", type=int)
-    setup.add_argument("--min-free-gib", type=int, default=0)
-    setup.add_argument("--max-load", type=int, default=0)
+    setup.add_argument("--min-free-gib", type=int, default=5, help="pause new starts below this disk space (default: 5)")
     setup.add_argument("--pause-on-memory-pressure", action=argparse.BooleanOptionalAction)
     commands.add_parser("register", help="save the default worker").add_argument("host")
     setup.add_argument("--received-ttl", type=duration, default=DAY)
@@ -2419,7 +2567,7 @@ def main():
     stats.add_argument("--host")
     stats.add_argument("--project", action="store_true", help="filter by the current project")
     stats.add_argument("--limit", type=int, help="number of recent jobs (default 100); summary uses all matches")
-    probe = commands.add_parser("probe", help="inspect the current SSH connection, interface and worker CPU budget")
+    probe = commands.add_parser("probe", help="inspect the current SSH connection, interface and worker capabilities")
     probe.add_argument("--host")
     probe.add_argument("--route", action="store_true", help="inspect transfer cost without login or signing checks")
     probe.add_argument("--notary-profile", help="check a named worker Keychain profile using notarytool history")
@@ -2437,7 +2585,8 @@ Inputs include tracked and nonignored untracked files across the Git worktree.
 Run outload context to discover personal profiles and helpers. Use --report
 for generated paths that may be missing or produced on failure. Only secret
 names belong on the command line. Run in the caller's
-relative directory, with a shared cache and serial execution per worktree/lane.
+relative directory. Independent jobs run in parallel in isolated, reusable workspaces.
+Submit them before waiting. Use --lock NAME only to serialize a shared resource.
 Use a worker with the required tools. On macOS a logged-in user session is
 used automatically. Install or launch received apps on the requested Mac. Combined stdout + stderr is printed
 after completion. Job IDs, artifact paths and recovery advice go to stderr.
@@ -2445,14 +2594,13 @@ Use --json for delivered absolute output paths; use receive ID --json to recover
 After uncertain acceptance use resume ID. Never repeat the command blindly; an exit code alone cannot establish non-submission.""")
         execute.add_argument("--host", help="worker SSH alias (default: registered worker)")
         execute.add_argument("-P", "--profile", help="apply a personal profile from outload context")
-        execute.add_argument("--cpu", type=int, help="override automatic CPU request (100 = one core); otherwise use recent successful runs, initially 100")
-        execute.add_argument("--lane", default="default", help="worker workspace name (default: default)")
+        execute.add_argument("--lock", metavar="NAME", help="serialize jobs sharing this name on the worker account")
         execute.add_argument("--output", default=[], action="append", metavar="PATH", help="require a caller-relative path on success (repeatable)")
         execute.add_argument("--report", default=[], action="append", metavar="PATH", help="return a generated caller-relative path if present, even on failure (repeatable)")
         execute.add_argument("--dest", help="publish outputs to a new directory under an existing parent (default: temporary, 3d)")
         execute.add_argument("--keep", action="store_true", help="keep worker results available after delivery")
         execute.add_argument("--exclude", default=[], action="append", metavar="PATTERN", help="exclude a Git-root-relative pattern (repeatable)")
-        execute.add_argument("--dry-run", action="store_true", help="preview inputs offline; an implicit CPU value of 100 is the fallback before worker lookup")
+        execute.add_argument("--dry-run", action="store_true", help="preview inputs offline")
         execute.add_argument("--include", default=[], action="append", help="include a specific Git-root-relative input, even if ignored")
         execute.add_argument("--preserve", default=[], action="append", help="retain a Git-root-relative build cache between jobs")
         execute.add_argument("--env", default=[], action="append", metavar="KEY=VALUE", help="set a non-secret worker variable")
@@ -2466,8 +2614,15 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
         if action == "exec":
             execute.add_argument("--preflight", action="store_true", help="estimate transfers and inspect worker without submitting (JSON)")
     for name in ("resume", "status", "wait", "logs", "receive", "release", "cancel"):
-        sub = commands.add_parser(name, help=f"{name} a previously submitted job")
-        sub.add_argument("job", help="original job ID")
+        description = "inspect live worker resources and jobs, or one job by ID" if name == "status" else (
+            f"{name} a previously submitted job")
+        sub = commands.add_parser(name, help=description)
+        if name == "status":
+            sub.add_argument("job", nargs="?", help="job ID (omit to inspect the worker)")
+            sub.add_argument("--host", help="worker alias for the overview")
+            sub.add_argument("--json", action="store_true", help="show the overview as JSON")
+        else:
+            sub.add_argument("job", help="original job ID")
         if name in ("resume", "wait"):
             sub.add_argument("--json", action="store_true", help="include transport errors as JSON")
         if name == "resume":
@@ -2502,12 +2657,16 @@ After uncertain acceptance use resume ID. Never repeat the command blindly; an e
         return int(bool(counts["worker_errors"]))
     args = parser.parse_args()
     if args.action == "context":
+        if args.host and not args.live:
+            parser.error("context --host requires --live")
         return show_context(args)
+    if args.action == "status" and args.job and args.host:
+        parser.error("a job ID already selects its original worker")
     if args.action == "probe" and args.route and args.notary_profile:
         parser.error("choose --route or --notary-profile")
     if args.action == "gc" and (args.prune_workspaces or args.prune_cache):
         if args.older_than is None or args.client_only:
-            parser.error("lane pruning requires --older-than and worker collection")
+            parser.error("slot pruning requires --older-than and worker collection")
     if args.action in {"exec", "submit"}:
         if args.action == "submit" and args.command[:1] != ["--"]:
             parser.error("submit requires -- COMMAND [ARG ...]")

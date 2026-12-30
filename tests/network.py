@@ -121,7 +121,7 @@ os.execv(os.environ["CLI"], [os.environ["CLI"], *args])
     args = ("exec", "--json", "--output", "result")
     command = ("--", "python3", "-c", "import os;open('result','wb').write(os.urandom(200000))")
     preview = run(*args, "--preflight", *command)
-    assert preview["budget"]["would_defer"] and preview["worker"]["lane_busy"] is False
+    assert preview["budget"]["would_defer"] and preview["worker"]["running_jobs"] == 0
     stopped = run(*args, *command, code=75)
     assert stopped["submission"] == "not_submitted" and stopped["phase"] == "upload"
     assert not (home / "jobs" / stopped["job"]).exists()
