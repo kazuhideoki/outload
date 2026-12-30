@@ -2,7 +2,7 @@
 
 Run Git worktree commands on another Mac over SSH. Independent jobs run in parallel, including jobs from the same worktree. Each job gets exclusive use of a cached workspace. Inputs are frozen locally before upload, so you can keep editing, disconnect after acceptance, or collect outputs later.
 
-![outload overview: one worktree submits two jobs over SSH that run concurrently in separate cached slots of its repository pool on a worker Mac, while another repository's job sharing --lock waits only for that lock; live worker health, logs, and declared outputs return by job ID](docs/assets/overview.svg)
+![outload overview: check live worker health with outload status, submit two jobs from one worktree that run concurrently in separate cached slots of its repository pool on a worker Mac while another repository's job sharing --lock waits only for that lock, then collect logs and declared outputs by job ID](docs/assets/overview.svg)
 
 ## Quick start
 
