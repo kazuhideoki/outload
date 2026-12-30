@@ -11,20 +11,20 @@ import time
 CLI = Path(__file__).resolve().parents[1] / "outload"
 
 
-def check_lane_retention(cmd, repo, home):
+def check_slot_retention(cmd, repo, home):
     jid = cmd("submit", "--output", "report", "--", "cp", "data", "report").stdout.strip()
     cmd("wait", jid)
     with sqlite3.connect(home / "queue.db") as con:
-        lane, = con.execute("SELECT lane FROM jobs WHERE id=?", (jid,)).fetchone()
+        slot, = con.execute("SELECT slot FROM jobs WHERE id=?", (jid,)).fetchone()
         old = time.time() - 15 * 86400
-        con.execute("UPDATE jobs SET finished=? WHERE lane=?", (old, lane))
+        con.execute("UPDATE jobs SET finished=? WHERE slot=?", (old, slot))
         policy = json.loads(con.execute("SELECT spec FROM host_policy").fetchone()[0])
         assert policy["workspace_ttl"] == 14 * 86400 and policy["cache_ttl"] == 14 * 86400
         legacy = {key: value for key, value in policy.items() if key not in ("workspace_ttl", "cache_ttl")}
         con.execute("UPDATE host_policy SET spec=?", (json.dumps(legacy),))
 
-    work = home / "workspaces" / lane
-    cache = home / "cache" / lane
+    work = home / "workspaces" / slot
+    cache = home / "cache" / slot
     orphan = cache.parent / ("f" * 64)
     orphan.mkdir()
     os.utime(orphan, (old, old))
@@ -93,7 +93,8 @@ if sys.argv[1:2] == ["_trash"]:
     readonly = leftover / "modules"
     readonly.mkdir()
     (readonly / "partial").write_bytes(b"left")
-    readonly.chmod(0o555)
+    readonly.chmod(0o000)
+    leftover.chmod(0o333)
     counts = json.loads(cmd("gc", "--worker-only").stdout)
     assert counts["worker_bytes"] == 4 and not leftover.exists()
     assert counts["worker_workspaces_pruned"] == 0
@@ -103,7 +104,7 @@ if sys.argv[1:2] == ["_trash"]:
     cmd("gc", "--worker-only")
     assert work.exists() and cache.exists()
     with sqlite3.connect(home / "queue.db") as con:
-        con.execute("UPDATE jobs SET finished=? WHERE lane=?", (old, lane))
+        con.execute("UPDATE jobs SET finished=? WHERE slot=?", (old, slot))
     cmd("gc", "--worker-only")
     assert work.exists() and not cache.exists()
 
@@ -134,7 +135,7 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
         subprocess.run(["git", "init", "-q", repo], check=True)
         (repo / ".gitignore").write_text("*\n!data\n!.gitignore\n")
         (repo / "data").write_bytes(os.urandom(128 * 1024))
-        cmd("setup", "local", "--cpu-budget", "100", "--no-pause-on-memory-pressure")
+        cmd("setup", "local", "--no-pause-on-memory-pressure")
         cmd("register", "local")
         builds = []
         for _ in range(3):
@@ -147,9 +148,8 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
         job = home / "jobs" / kept
         archive = job / "result.zip"
         assert archive.exists()
-        cmd("exec", "--lane", "waiting", "--", "true")
-        hold = cmd("submit", "--lane", "hold", "--", "sleep", "30").stdout.strip()
-        queued = cmd("submit", "--lane", "waiting", "--", "sleep", "30").stdout.strip()
+        hold = cmd("submit", "--lock", "gate", "--", "sleep", "30").stdout.strip()
+        queued = cmd("submit", "--lock", "gate", "--", "sleep", "30").stdout.strip()
         assert json.loads(cmd("status", hold).stdout)["state"] == "running"
         assert json.loads(cmd("status", queued).stdout)["state"] == "queued"
         cmd("gc", "--older-than", "0", "--worker-only", "--include-unreceived", "--dry-run")
@@ -161,9 +161,9 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
                 cmd("release", kept)
                 assert archive.exists()
         cmd("gc", "--worker-only", "--prune-workspaces", "--prune-cache", "--older-than", "0")
-        for active in (hold, queued):
-            lane = json.loads(cmd("status", active).stdout)["lane"]
-            assert (home / "workspaces" / lane).is_dir() and (home / "cache" / lane).is_dir()
+        slot = json.loads(cmd("status", hold).stdout)["slot"]
+        assert (home / "workspaces" / slot).is_dir() and (home / "cache" / slot).is_dir()
+        assert json.loads(cmd("status", queued).stdout)["slot"] is None
         cmd("gc", "--worker-only", "--older-than", "0")
         for active in (hold, queued):
             assert (home / "jobs" / active / "input.zip").exists()
@@ -174,7 +174,7 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
         stats = json.loads(cmd("stats", "exec[.]: cp data", "--limit", "1").stdout)
         assert stats["summary"][0]["samples"] == 4 and len(stats["recent"]) == 1
         row = stats["recent"][0]
-        assert row["cpu_source"] == "auto"
+        assert row["measured_cpu"] >= 0
         assert row["id"] == kept and row["mode"] == "exec" and len(row["command_key"]) == 64
         assert row["input_bytes"] > 0 and row["result_bytes"] == row["download_bytes"] > 0
         assert all(row[key] >= 0 for key in ("prepare_seconds", "upload_seconds", "queue_seconds",
@@ -182,7 +182,7 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
 
         cmd("cancel", queued)
         cancelled = json.loads(cmd("stats", "exec[.]: sleep 30").stdout)["recent"][0]
-        assert cancelled["reserved_cpu"] is None and cancelled["queue_seconds"] >= 0
+        assert cancelled["slot"] is None and cancelled["last_wait_reason"] == "lock" and cancelled["queue_seconds"] >= 0
         cmd("cancel", hold)
         assert cmd("wait", hold, ok=False).returncode == 130
         assert not (home / "jobs" / queued / "input.zip").exists()
@@ -277,14 +277,14 @@ sys.exit(255 if os.environ.get('DROP') == args[1] else code)
         cmd("register", "local")
         assert float((home / "client-gc.lock").read_text()) > 0
         assert (bad / "artifacts").is_dir()
-        lane_home = repo / "lane-state"
+        slot_home = repo / "slot-state"
 
-        def lane_cmd(*args, extra=None, **kwargs):
-            return cmd(*args, extra={"OUTLOAD_HOME": str(lane_home)} | (extra or {}), **kwargs)
+        def slot_cmd(*args, extra=None, **kwargs):
+            return cmd(*args, extra={"OUTLOAD_HOME": str(slot_home)} | (extra or {}), **kwargs)
 
-        lane_cmd("setup", "local", "--unreceived-ttl", "0", "--no-pause-on-memory-pressure")
-        lane_cmd("register", "local")
-        check_lane_retention(lane_cmd, repo, lane_home)
+        slot_cmd("setup", "local", "--unreceived-ttl", "0", "--no-pause-on-memory-pressure")
+        slot_cmd("register", "local")
+        check_slot_retention(slot_cmd, repo, slot_home)
         print("PASS: immediate release, lost replies, locks, retention clocks, local ownership and byte counts")
 
 

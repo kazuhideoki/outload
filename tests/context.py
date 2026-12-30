@@ -38,7 +38,7 @@ def main():
         folder = Path(empty["directory"])
         assert json.loads(run("context", "--json", cwd=linked))["directory"] == str(folder)
         assert json.loads(run("context", "--json", cwd=other))["directory"] != str(folder)
-        (repo / "outload.toml").write_text('[project]\nexclude=["logs"]\n[profiles.browser]\ncpu=999\n')
+        (repo / "outload.toml").write_text('[project]\nexclude=["logs"]\n[profiles.browser]\nhelpers=["untrusted"]\n')
         (repo / "logs").touch()
         (repo / "ignored").touch()
         (repo / "browser-only-exclusion").touch()
@@ -49,7 +49,6 @@ def main():
 [project]
 exclude = ["ignored"]
 [profiles.browser]
-cpu = 300
 exclude = ["browser-only-exclusion"]
 reports = ["diagnostics"]
 helpers = ["run-browser"]
@@ -66,7 +65,7 @@ helpers = ["unsafe"]
         (folder / "scripts/unsafe").symlink_to(script)
         overview = json.loads(run("context", "--json", "-P", "browser", cwd=repo / "app"))
         assert overview["cwd"] == "app" and overview["effective"]["exclude"] == ["logs", "ignored", "browser-only-exclusion"]
-        assert overview["effective"]["cpu"] == 300 and overview["helpers"] == ["run-browser", "unrelated"]
+        assert overview["helpers"] == ["run-browser", "unrelated"]
         assert overview["guide"] == "Use the browser profile."
         guided = run("context", cwd=linked)
         assert guided.index("Execution guide:") < guided.index("Personal guide:") < guided.index("Use the browser")
@@ -78,18 +77,22 @@ helpers = ["unsafe"]
         run(*scoped, code=1)
         run(*scoped, cwd=repo / "app")
         flags = ("-P", "browser", "--", "run-browser")
-        preview = json.loads(run("exec", "--cpu", "250", "--dry-run", *flags))
+        preview = json.loads(run("exec", "--lock", "port:8080", "--dry-run", *flags))
         assert preview["files"] == ["outload.toml"] and preview["helpers"] == ["run-browser"]
-        assert preview["reports"] == ["diagnostics"] and preview["cpu"] == 250
+        assert preview["reports"] == ["diagnostics"] and preview["lock_name"] == "port:8080"
         plain = json.loads(run("exec", "--dry-run", "--", "true"))
-        assert not plain["helpers"] and not plain["reports"] and plain["cpu"] == 100
+        assert not plain["helpers"] and not plain["reports"] and plain["lock_name"] is None
         assert "browser-only-exclusion" in plain["files"]
         run("setup", "local")
         run("register", "local")
-        # Hold the lane so we can inspect the frozen input before execution.
-        gate = run("submit", "--", "sleep", "60").strip()
+        assert "outload submit" in plain_context and "outload context --live" in plain_context
+        assert "CPU:" in run("context", "--live")
+        live = json.loads(run("context", "--live", "--json", "--host", "local"))
+        assert not live["worker"]["jobs"] and live["worker"]["logical_cpus"] > 0
+        # Hold a resource lock while inspecting the frozen input.
+        gate = run("submit", "--lock", "test", "--", "sleep", "60").strip()
         try:
-            jid = run("submit", *flags, cwd=repo / "app").strip()
+            jid = run("submit", "--lock", "test", *flags, cwd=repo / "app").strip()
             script.write_text("changed after acceptance")
             with zipfile.ZipFile(home / "jobs" / jid / "input.zip") as archive:
                 assert "helpers/run-browser" in archive.namelist()
@@ -97,7 +100,7 @@ helpers = ["unsafe"]
         finally:
             run("cancel", gate)
         row = json.loads(run("wait", jid, code=12))
-        assert row["requested_cpu"] == 300 and row["profile"] == "browser"
+        assert row["lock_name"] == "test" and row["profile"] == "browser"
         run("receive", jid, root / "delivery")
         assert (root / "delivery/diagnostics").read_text().strip() == "original"
         assert not (home / "jobs" / jid / "helpers").exists()

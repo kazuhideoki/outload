@@ -71,12 +71,12 @@ assert "EXTRA" not in os.environ and not os.path.exists("private.txt")
         # An env file is excluded by identity even for explicit includes.
         secrets_file.unlink()
         (repo / "also-private").unlink()
-        # Hold the lane while inspecting the worker's waiting-only copy.
-        gate = run("submit", "--", "sleep", "60").strip()
+        # Hold the resource lock while inspecting the worker's waiting-only copy.
+        gate = run("submit", "--lock", "gate", "--", "sleep", "60").strip()
         client = home / "client"
         worker = home / "jobs"
         pending = home / "secrets"
-        flags = ("--pass-secret", "MY_TOKEN")
+        flags = ("--lock", "gate", "--pass-secret", "MY_TOKEN")
         token = {"MY_TOKEN": first}
         try:
             jid = run("submit", *flags, "--", "true", extra=token).strip()
@@ -104,9 +104,11 @@ time.sleep(2)
 raise SystemExit(23)
 """
         jid = run("submit", *flags, "--report", "diagnostics", "--", "python3", "-c", check, extra=token).strip()
-        lane = json.loads(run("status", jid))["lane"]
         deadline = time.monotonic() + 12
-        while not (home / "workspaces" / lane / "diagnostics").exists():
+        while True:
+            slot = json.loads(run("status", jid))["slot"]
+            if slot and (home / "workspaces" / slot / "diagnostics").exists():
+                break
             assert time.monotonic() < deadline
             time.sleep(0.05)
         assert not (pending / jid).exists()
@@ -158,7 +160,7 @@ exec /bin/sh -c "$cmd"
         run("resume", jid, "--secret-env-file", recovery, extra=settings)
         run("wait", jid, extra=settings)
         run("resume", jid, extra=force)
-        gate = run("submit", "--", "sleep", "60").strip()
+        gate = run("submit", "--lock", "gate", "--", "sleep", "60").strip()
         try:
             jid = run("submit", "--host", "fake", *flags, "--", "true",
                       extra=force | {"FAULT": "lost"}, code=1).strip()

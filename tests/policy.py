@@ -50,33 +50,45 @@ Path("report").write_text(value)
 print(sum(x*x for x in range(500000)))
 """)
         (repo / "outload.toml").write_text('[project]\nname="policy-fixture"\nexclude=[".*"]\n')
-        run("setup", host, "--cpu-budget", "150", "--min-free-gib", "999999999")
+        run("setup", host, "--min-free-gib", "999999999")
         run("register", host)
+        # Even the first job must wait for disk. The scheduler rechecks on setup.
+        held = run("submit", "--", "true").stdout.strip()
+        try:
+            for _ in range(10):
+                live = json.loads(run("status", "--json").stdout)
+                job = next(j for j in live["jobs"] if j["id"] == held)
+                if job["wait_reason"] == "disk":
+                    break
+            assert live["blocked_by"] == "disk" and job["slot"] is None and job["wait_reason"] == "disk"
+        finally:
+            run("setup", host)
+        run("wait", held)
         for value in ("one", "two"):
             if value == "two":
                 (repo / "source").write_text(value)
                 (repo / "old").unlink()
             dest = Path(tmp) / value
-            result = run("exec", "--cpu", "180", "--json", "--dest", str(dest), "--output", "report", "--", "python3", "task.py")
+            result = run("exec", "--json", "--dest", str(dest), "--output", "report", "--", "python3", "task.py")
             assert (dest / "report").read_text() == value
             jid = json.loads(result.stdout)["job"]
-            assert json.loads(run("status", jid).stdout)["cpu"] == 150
-        rejected = run("exec", "--cpu", "180", "--json", "--dest", str(dest), "--output", "report", "--", "python3", "task.py", check=False)
+            assert json.loads(run("status", jid).stdout)["slot"]
+        rejected = run("exec", "--json", "--dest", str(dest), "--output", "report", "--", "python3", "task.py", check=False)
         error = json.loads(rejected.stdout)
         assert rejected.returncode != 0 and error["submission"] == "not_submitted"
         assert "new destination" in error["error"] and (dest / "report").read_text() == "two"
         stats = json.loads(run("stats", "--project").stdout)
-        assert stats["summary"][0]["samples"] >= 2
+        assert any(row["samples"] >= 2 for row in stats["summary"])
         recent = stats["recent"][0]
-        assert recent["cpu_source"] == "explicit" and recent["requested_cpu"] == 180 and recent["reserved_cpu"] == 150
+        assert "requested_cpu" not in recent and "reserved_cpu" not in recent
         assert recent["cpu_seconds"] > 0 and recent["elapsed"] > 0 and recent["measured_cpu"] > 0
 
-        first = run("submit", "--cpu", "25", "--lane", "sleep", "--", "sleep", "120").stdout.strip()
+        first = run("submit", "--lock", "resource", "--", "sleep", "120").stdout.strip()
         for _ in range(20):
             if json.loads(run("status", first).stdout)["state"] == "running":
                 break
             time.sleep(0.15)
-        second = run("submit", "--cpu", "25", "--lane", "hold", "--", "sleep", "120").stdout.strip()
+        second = run("submit", "--lock", "resource", "--", "sleep", "120").stdout.strip()
         time.sleep(1)
         assert json.loads(run("status", second).stdout)["state"] == "queued"
         run("cancel", second)
@@ -84,7 +96,7 @@ print(sum(x*x for x in range(500000)))
         for jid in (first, second):
             assert run("wait", jid, check=False).returncode == 130
             assert json.loads(run("status", jid).stdout)["state"] == "cancelled"
-        print("PASS: registered worker, CPU stats, pressure gate, cancellation, Git inputs, symlinks, persistent lane")
+        print("PASS: registered worker, CPU stats, pressure gate, cancellation, Git inputs, symlinks, slot reuse")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ CLI = Path(__file__).resolve().parents[1] / "outload"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="local")
-    parser.add_argument("--configured", action="store_true", help="reuse worker policy; needs at least 300 CPU")
+    parser.add_argument("--configured", action="store_true", help="reuse worker policy")
     options = parser.parse_args()
     host = options.host
     with tempfile.TemporaryDirectory() as tmp:
@@ -29,7 +29,7 @@ def main():
             return json.loads(cmd("status", jid).stdout)
 
         if not options.configured:
-            cmd("setup", host, "--cpu-budget", "300")
+            cmd("setup", host)
         for name in ("first", "second"):
             repo = root / name
             repo.mkdir()
@@ -44,9 +44,9 @@ def main():
                       "print('finished'); sys.exit(int(sys.argv[2]))")
             (repo / "job.py").write_text(script)
 
-        def submit(task, repo):
-            cpu, seconds, code = {"heavy": (200, 6, 0), "light": (100, 2, 0), "fail": (100, 0, 7)}[task]
-            return cmd("submit", "--cpu", str(cpu), "--host", host, "--output", "result", "--",
+        def submit(task, repo, *flags):
+            seconds, code = {"heavy": (6, 0), "light": (3, 0), "fail": (0, 7)}[task]
+            return cmd("submit", *flags, "--host", host, "--output", "result", "--",
                        "python3", "job.py", str(seconds), str(code), repo=root / repo).stdout.strip()
 
         with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -60,9 +60,8 @@ def main():
             cmd("wait", jid)
         a, b, c = map(status, (heavy, light, next_job))
         assert max(a["started"], b["started"]) < min(a["finished"], b["finished"])
-        assert c["started"] >= b["finished"]
-        if not options.configured:
-            assert c["started"] >= a["finished"]
+        assert c["started"] < b["finished"] and c["slot"] != b["slot"]
+        assert c["pool"] == b["pool"] != a["pool"]
         cmd("receive", next_job, "result-one")
         cmd("resume", next_job)
         cmd("receive", next_job, "result-two")
@@ -97,11 +96,13 @@ def main():
         assert status(report)["started"] == started
         cmd("release", report)
         print("PASS: temporary secret, failed diagnostic job and repeat report delivery")
-        # Two one-slot jobs using the same persistent cache must serialize.
-        lane_jobs = [submit("light", "first") for _ in range(2)]
-        for jid in lane_jobs:
+        # A named resource lock spans repositories on this worker account.
+        shared = ("--lock", "acceptance-" + os.urandom(8).hex())
+        one, two = [submit("light", repo, *shared) for repo in ("first", "second")]
+        for jid in (one, two):
             cmd("wait", jid)
-        assert status(lane_jobs[1])["started"] >= status(lane_jobs[0])["finished"]
+        assert status(two)["started"] >= status(one)["finished"]
+        assert status(two)["last_wait_reason"] == "lock"
 
         if host != "local":
             fake_bin = root / "fault-bin"
@@ -133,7 +134,7 @@ exit 255
 
         print(json.dumps({k: status(next_job)[k] for k in
                           ("prepare_seconds", "upload_bytes", "upload_seconds", "receipt")}))
-        print("PASS: concurrent repositories, shared CPU budget, frozen inputs, retry, repeat receipt, failure logs")
+        print("PASS: concurrent repositories, isolated parallel slots and worker locks, frozen inputs, retry, repeat receipt, failure logs")
 
 
 if __name__ == "__main__":

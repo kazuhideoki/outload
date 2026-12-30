@@ -6,10 +6,8 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
-import time
 
 CLI = Path(__file__).resolve().parents[1] / "outload"
 
@@ -42,6 +40,9 @@ def main():
         for args in [("--help",), ("exec", "--help"), ("submit", "--help")]:
             run(*args)
         run("exec", "--", code=2)
+        run("exec", "--cpu", "100", "--", "true", code=2)
+        run("submit", "--lane", "default", "--", "true", code=2)
+        run("exec", "--dry-run", "--lock", "", "--", "true", code=1)
         run("exec", "--dest", "out", "--", "true", code=2)
         preview = json.loads(run("exec", "--dry-run", "--", "echo", "--", "").stdout)
         assert preview["files"] == ["lockfile"] and preview["cwd"] == "frontend"
@@ -65,23 +66,19 @@ def main():
         (linked / "frontend").mkdir()
         assert preview_command("make", "check-ui", cwd=linked / "frontend")["command_key"] == key
 
-        run("setup", host, "--cpu-budget", "300", "--no-pause-on-memory-pressure")
+        run("setup", host, "--no-pause-on-memory-pressure")
         run("register", host)
-        # Linked worktrees share estimates, independent clones and explicit requests do not.
+        # A linked worktree can reuse an idle slot. An independent clone cannot.
         args = ("--", "true")
         first_run = job(run("exec", *args))
         first_row = json.loads(run("stats", "--project", "--limit", "1").stdout)["recent"][0]
-        assert first_row["id"] == first_run and first_row["cpu_source"] == "default"
-        expected = max(1, int(100 * first_row["cpu_seconds"] / first_row["elapsed"] + 0.5))
-        auto = job(run("exec", *args, cwd=linked / "frontend"))
-        status = json.loads(run("status", auto).stdout)
-        assert (status["requested_cpu"], status["cpu_source"]) == (expected, "auto")
-        explicit = job(run("exec", "--cpu", "370", *args))
-        status = json.loads(run("status", explicit).stdout)
-        assert (status["requested_cpu"], status["reserved_cpu"], status["cpu_source"]) == (370, 300, "explicit")
+        assert first_row["id"] == first_run and first_row["measured_cpu"] is not None
+        linked_job = job(run("exec", *args, cwd=linked / "frontend"))
+        linked_status = json.loads(run("status", linked_job).stdout)
+        assert linked_status["slot"] == first_row["slot"]
         (second / "frontend").mkdir()
         independent = job(run("exec", *args, cwd=second / "frontend"))
-        assert json.loads(run("status", independent).stdout)["cpu_source"] == "default"
+        assert json.loads(run("status", independent).stdout)["slot"] != first_row["slot"]
         assert "recursive" in run("exec", "--", "true", extra={"OUTLOAD_EXECUTING": "1"}, code=1).stderr
         run("exec", "--dry-run", "--", "true", extra={"OUTLOAD_EXECUTING": "1"})
         script = ("import os,sys; from pathlib import Path; "
@@ -94,7 +91,7 @@ def main():
         assert not (sub / "delivered").exists()
         jid = job(failed)
         row = json.loads(run("stats", "--project", "--limit", "1").stdout)["recent"][0]
-        assert row["id"] == jid and row["cpu_source"] == "default" and row["command_label"] == "python3"
+        assert row["id"] == jid and row["command_label"] == "python3"
         assert row["cwd"] == "frontend" and row["mode"] == "exec" and row["ready_seconds"] >= 0
         assert script not in json.dumps(row) and script not in (state / "client" / jid / "receipt.json").read_text()
         run("receive", jid, "again", code=1)
@@ -105,18 +102,33 @@ def main():
         echoes = [item for item in groups["summary"] if item["command_label"] == "echo"]
         assert len(groups["recent"]) == 1 and len({item["command_key"] for item in echoes}) == 2
 
-        # Ready cache, serial access within a worktree, parallel work across repos.
+        # A read-only tree left behind by a job must not poison the next
+        # checkout, even when a generated directory becomes a source directory.
+        run("exec", "--", "sh", "-ec",
+            "mkdir -p generated/nested incoming unreadable; touch generated/nested/old incoming/old; "
+            "chmod 555 generated; chmod 000 generated/nested unreadable; chmod 333 incoming", cwd=first)
+        (first / "incoming").mkdir()
+        (first / "incoming/new").write_text("fresh")
+        run("exec", "--", "sh", "-ec",
+            "test ! -e generated; test ! -e unreadable; test ! -e incoming/old; test -f incoming/new", cwd=first)
+
+        # Only one concurrent job can reuse the prepared cache. Others get fresh slots.
         run("exec", "--", "sh", "-c", "mkdir -p target; touch target/ready", cwd=first)
+
         def sleeping(cwd):
-            command = "test -e target/ready && sleep 2" if cwd == first else "sleep 2"
-            return job(run("exec", "--", "sh", "-c", command, cwd=cwd))
+            command = """set -eu
+if test -e target/ready; then echo warm; fi
+echo "$OUTLOAD_JOB_ID" > "$OUTLOAD_CACHE/owner"
+sleep 3
+test "$(cat "$OUTLOAD_CACHE/owner")" = "$OUTLOAD_JOB_ID"
+"""
+            return run("exec", "--", "sh", "-c", command, cwd=cwd)
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            ids = list(pool.map(sleeping, (first, second, first)))
-        a, b, c = [json.loads(run("status", i).stdout) for i in ids]
-        assert a["lane"] == c["lane"] == json.loads(run("status", jid).stdout)["lane"]
-        a, c = sorted((a, c), key=lambda r: r["started"])
-        assert a["finished"] <= c["started"] and b["lane"] != a["lane"]
-        assert any(max(b["started"], r["started"]) < min(b["finished"], r["finished"]) for r in (a, c))
+            results = list(pool.map(sleeping, (first, second, first)))
+        a, b, c = [json.loads(run("status", job(r)).stdout) for r in results]
+        assert sum("warm" in r.stdout for r in results) == 1
+        assert len({j["slot"] for j in (a, b, c)}) == 3
+        assert max(j["started"] for j in (a, b, c)) < min(j["finished"] for j in (a, b, c))
 
         (first / "private").touch()
         (first / "outload.toml").write_text('[project]\nexclude=["private"]\n')
@@ -148,48 +160,31 @@ def main():
         run(*opts, "--", "true", cwd=first, code=1)
         run("exec", "--dry-run", "--include", ".env.test", "--", "true", cwd=first, code=1)
         if host == "local":
-            shared_budget(root, state, first, second, run)
+            shared_lock(root, first, second, run)
             transport(root, sub, run, job)
-    print("PASS: ad-hoc jobs, preview, execution directory, lanes, outputs and recovery")
+    print("PASS: ad-hoc jobs, preview, execution directory, pooled workspaces, outputs and recovery")
 
 
-def shared_budget(root, state, first, second, run):
-    # The local worker can see this gate outside both repositories.
-    gate = root / "release-budget-job"
-    gate.touch()
-    for repo in (first, second):
-        (repo / "budget.py").write_text(
-            "import sys, time\nfrom pathlib import Path\n"
-            "for _ in range(600):\n"
-            "    if Path(sys.argv[1]).exists(): break\n"
-            "    time.sleep(0.05)\n"
-            "else: raise TimeoutError('budget test gate')\n")
-    warm = run("submit", "--", "python3", "budget.py", str(gate), cwd=first).stdout.strip()
-    run("wait", warm)
-    with sqlite3.connect(state / "queue.db") as con:
-        con.execute("UPDATE measurements SET cpu_seconds=2.5*elapsed WHERE id=?", (warm,))
-    gate.unlink()
+def shared_lock(root, first, second, run):
+    gate = root / "release-job"
+    script = 'while ! test -e "$1"; do sleep 0.1; done'
+    args = ("submit", "--lock", "fixed-port", "--", "sh", "-c", script, "sh", str(gate))
+    first_id = run(*args, cwd=first).stdout.strip()
     try:
-        heavy = run("submit", "--", "python3", "budget.py", str(gate), cwd=first).stdout.strip()
-        deadline = time.monotonic() + 10
-        heavy_status = json.loads(run("status", heavy).stdout)
-        while heavy_status["state"] == "queued" and time.monotonic() < deadline:
-            time.sleep(0.05)
-            heavy_status = json.loads(run("status", heavy).stdout)
-        other = run("submit", "--", "python3", "budget.py", str(gate), cwd=second).stdout.strip()
-        # A later job in a separate lane fits the remaining 50 units. Its completion
-        # proves dispatch considered the earlier 100-unit job while the gate was closed.
-        run("exec", "--cpu", "50", "--lane", "budget-witness", "--", "true", cwd=second)
-        waiting = json.loads(run("status", other).stdout)
-        assert (heavy_status["state"], heavy_status["cpu_source"], heavy_status["reserved_cpu"]) == ("running", "auto", 250)
-        assert waiting["lane"] != heavy_status["lane"]
-        assert (waiting["state"], waiting["cpu_source"], waiting["requested_cpu"]) == ("queued", "default", 100)
-        assert waiting["reserved_cpu"] is None
+        waiting_id = run(*args, cwd=second).stdout.strip()
+        # A blocked resource must not stall later, unrelated work.
+        run("exec", "--", "true", cwd=second)
+        live = json.loads(run("status", "--json").stdout)
+        jobs = {j["id"]: j for j in live["jobs"]}
+        assert jobs[first_id]["state"] == "running"
+        assert jobs[waiting_id]["wait_reason"] == "lock" and jobs[waiting_id]["slot"] is None
+        assert "queued/lock" in run("status").stdout
+        assert script not in json.dumps(live)
     finally:
         gate.touch()
-    done = json.loads(run("wait", heavy).stdout)
-    admitted = json.loads(run("wait", other).stdout)
-    assert admitted["started"] >= done["finished"] and admitted["reserved_cpu"] == 100
+    done = json.loads(run("wait", first_id).stdout)
+    admitted = json.loads(run("wait", waiting_id).stdout)
+    assert admitted["started"] >= done["finished"] and admitted["last_wait_reason"] == "lock"
 
 
 def transport(root, sub, run, job):
@@ -229,7 +224,7 @@ exec /bin/sh -c "$remote_command"
     # Local setup in the isolated worker state avoids installing over a real remote.
     run("setup", "local", "--no-pause-on-memory-pressure", extra={"OUTLOAD_HOME": str(remote / ".outload")})
     probe = json.loads(run("probe", "--host", "fake", extra=settings).stdout)
-    assert probe["ssh_connection"].split()[2] == "127.0.0.1" and probe["cpu_budget"] > 0
+    assert probe["ssh_connection"].split()[2] == "127.0.0.1" and probe["logical_cpus"] > 0
     options = ("exec", "--host", "fake", "--output", "result", "--keep")
     command = ("--", "sh", "-c", "echo done >result; echo ok")
     run("exec", "--host", "fake", "--", "true", extra=settings | {"TEST_FAULT": "early"})
@@ -244,9 +239,6 @@ exec /bin/sh -c "$remote_command"
         "outload", "receive", job(recovered), str(sub / "other"), "--release", "--json"]
     for fault in ("old", "offline", "ack", "wait", "logs", "receive", "release"):
         opts = options[:-1] if fault == "release" else options
-        if fault == "ack":
-            with sqlite3.connect(remote / ".outload/queue.db") as con:
-                con.execute("UPDATE measurements SET cpu_seconds=elapsed*0.25")
         result = run(*opts, "--dest", fault, *command, extra=settings | {"TEST_FAULT": fault},
                      code=0 if fault == "release" else 1)
         jid = job(result)
@@ -264,23 +256,13 @@ exec /bin/sh -c "$remote_command"
             assert f"outload resume {jid}" in result.stderr
             run("wait", jid, extra=settings)
             before = json.loads(run("status", jid, extra=settings).stdout)
-            assert (before["cpu_source"], before["requested_cpu"]) == ("auto", 25)
-            # Complete another matching job, then give this isolated history deterministic timings.
-            run(*options, "--dest", "new-history", *command, extra=settings)
-            with sqlite3.connect(remote / ".outload/queue.db") as con:
-                con.execute("UPDATE measurements SET cpu_seconds=elapsed*5 WHERE command_key=?", (before["command_key"],))
-            later = job(run(*options, "--dest", "after-change", *command, extra=settings))
-            assert json.loads(run("status", later, extra=settings).stdout)["requested_cpu"] == 500
-            assert before["requested_cpu"] != 500
             # A stale lookup forces resume to send the saved bytes through accept again.
             run("resume", jid, extra=settings | {"TEST_FAULT": "unknown"})
             restored = json.loads(run("status", jid, extra=settings).stdout)
             rows = json.loads(run("stats", "--host", "fake", extra=settings).stdout)["recent"]
             row = next(row for row in rows if row["id"] == jid)
-            for field in ("cpu_source", "requested_cpu", "reserved_cpu", "started"):
-                assert restored[field] == before[field]
-                if field != "started":
-                    assert row[field] == restored[field]
+            for field in ("slot", "lock_name", "started"):
+                assert row[field] == restored[field] == before[field]
         else:
             assert f"outload {fault} {jid}" in result.stderr
         run("wait", jid, extra=settings)

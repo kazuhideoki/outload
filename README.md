@@ -1,8 +1,8 @@
 # outload
 
-Run Git worktree commands on another Mac over SSH. Worktrees and repositories on the same worker account share one CPU budget and queue. Inputs are frozen locally before upload, so you can keep editing, disconnect after acceptance, or collect outputs later.
+Run Git worktree commands on another Mac over SSH. Independent jobs run in parallel, including jobs from the same worktree. Each job gets exclusive use of a cached workspace. Inputs are frozen locally before upload, so you can keep editing, disconnect after acceptance, or collect outputs later.
 
-![outload overview: a client Mac freezes Git worktree inputs and sends them over SSH; the worker Mac shares one CPU budget across worktrees and repositories, queues jobs that do not fit, runs each worktree in a cached lane, and returns logs and outputs](docs/assets/overview.svg)
+![Two jobs from one worktree run in parallel in separate cached workspaces on a worker Mac. Results return by job ID.](docs/assets/overview.svg)
 
 ## Quick start
 
@@ -14,11 +14,12 @@ ln -s "$PWD/outload" ~/.local/bin/outload
 export PATH="$HOME/.local/bin:$PATH"
 outload setup build-mac
 outload register build-mac
+outload context --live
 outload exec --output report.md -- cp README.md report.md
 outload stats --project
 ```
 
-`setup` captures the worker account's login-shell `PATH` and defaults `--cpu-budget` to `100` units per logical CPU (for example, `outload setup build-mac --cpu-budget 800` reserves at most eight busy cores' worth of estimated CPU). Override the registered host per request with `--host HOST`, or pass `--host local` for local testing. Submitted jobs always stay bound to their original host.
+`setup` captures the worker account's login-shell `PATH` and configures memory and free-space checks. Override the registered host per request with `--host HOST`, or pass `--host local` for local testing. Submitted jobs always stay bound to their original host.
 
 ## Usage
 
@@ -35,6 +36,21 @@ outload exec --dry-run -- make test
 
 If a connection drops, follow the diagnostic instead of re-running blindly: rerun elsewhere only when reported as not submitted, use `outload resume ID` when acceptance is uncertain (resends the frozen input only if absent), and continue an accepted job by its ID with `wait`, `logs`, and `receive`.
 
+### Running independent checks
+
+Check `outload status` before splitting a large suite. Submit independent checks **before waiting for any of them**. Each submission freezes its own input. Keep the source unchanged during submission if the checks must cover the same revision.
+
+```sh
+api=$(outload submit -- make test-api)
+ui=$(outload submit --report test-results -- make test-ui)
+outload status
+outload wait "$api"
+outload wait "$ui"
+outload receive "$ui" --json  # if diagnostics were produced
+```
+
+Two sequential `exec` calls still wait one after the other. For dependent steps, wait for the prerequisite to succeed. If one command needs another's files, run them in the same job, for example `outload exec -- sh -c 'make build && make test'`.
+
 ### Inputs and `outload.toml`
 
 Git selects tracked and non-ignored files across the worktree, including uncommitted edits, while automatically omitting `.git`, `.outload`, `.env*`, `.npmrc`, `target`, and `node_modules`. An optional root `outload.toml` defines static project defaults:
@@ -49,7 +65,7 @@ preserve = [".work/compiler-cache"]
 
 ### Personal settings, profiles and scripts
 
-Run `outload context` in any worktree to see the worker alias, applicable paths, available profiles, helpers and personal guide. The text view also shows a shared execution guide before any personal advice. In JSON, `guide` contains only the personal guide. This works offline, without a registered host or a project config. Use `outload context -P e2e --json` to inspect one resolved profile. The `directory` field points to a personal directory under `$OUTLOAD_HOME/projects/` (default `~/.outload/projects/`). Linked worktrees share it via their resolved Git common directory. Independent clones have separate directories.
+Run `outload context` in any worktree to see the worker alias, applicable paths, available profiles, helpers and personal guide. The shared execution guide comes before personal advice. JSON separates `execution_guide` and the personal `guide`. This works offline, without a registered host or a project config. Use `outload context -P e2e --json` to inspect one resolved profile. The `directory` field points to a personal directory under `$OUTLOAD_HOME/projects/` (default `~/.outload/projects/`). Linked worktrees share it via their resolved Git common directory. Independent clones have separate directories.
 
 To get started, create that directory and add any of these optional files there. No changes to the target repository are required.
 
@@ -62,7 +78,6 @@ To get started, create that directory and add any of these optional files there.
 exclude = [".work"]
 
 [profiles.e2e]
-cpu = 400
 require_login_session = true
 reports = ["test-results"]
 # helpers = ["with-preview"]    # provide scripts/with-preview first
@@ -76,9 +91,9 @@ outload exec -P e2e --include .work/repro.mjs -- node .work/repro.mjs
 
 Optional profile `cwd = "service/app"` requires running from that directory relative to the Git root (`"."` for the root). A mismatch stops submission, including dry runs, without changing directories. You can still inspect the profile with `context` from anywhere in the worktree.
 
-Only explicit `-P NAME` selects a profile. Repository `outload.toml` cannot select personal helpers or secrets. The input lists (`include`, `exclude`, `preserve`) combine across the repository, personal project, profile and CLI, with the usual explicit include rules. CLI `--cpu` wins. CLI reports and secret names extend the profile. Report paths are relative to the command's working directory.
+Only explicit `-P NAME` selects a profile. Repository `outload.toml` cannot select personal helpers or secrets. The input lists (`include`, `exclude`, `preserve`) combine across the repository, personal project, profile and CLI, with the usual explicit include rules. CLI reports and secret names extend the profile. Report paths are relative to the command's working directory.
 
-Selected helpers are frozen with the input, extracted outside the lane, exposed via `OUTLOAD_SCRIPTS` and prepended to `PATH` for that job. Use distinct names to avoid shadowing installed tools. Provide runtimes and dependencies on the worker or install them in the command. For one-off servers, bind a free loopback port and pass its URL to the test in the same job. The runner terminates remaining processes in the command's process group on exit. Commands that create separate sessions or process groups must clean those up themselves.
+Selected helpers are frozen with the input, extracted outside the workspace, exposed via `OUTLOAD_SCRIPTS` and prepended to `PATH` for that job. Use distinct names to avoid shadowing installed tools. Provide runtimes and dependencies on the worker or install them in the command. For one-off servers, bind a free loopback port and pass its URL to the test in the same job. The runner terminates remaining processes in the command's process group on exit. Commands that create separate sessions or process groups must clean those up themselves.
 
 ### Temporary secrets
 
@@ -96,11 +111,13 @@ outload exec --secret-env-file ~/.config/integration.keys --pass-secret TEST_TOK
 
 Update the worker with `outload setup` (including your usual policy options) before using reports, helpers or secrets. A client requiring an unsupported feature stops before sending the payload.
 
-### Lanes and CPU budget
+### Workspaces, locks and worker health
 
-Each `(client hostname, worktree root, lane)` gets a serial cached workspace on the worker (`--lane` defaults to `default`). Before each command, `outload` refreshes source files, clears declared `--output` paths, and retains real `target` and `node_modules` directories, `preserve` paths, and `OUTLOAD_CACHE`. Commands must still succeed with an empty cache.
-
-When `--cpu` is omitted, the worker estimates CPU from the median of up to five recent successful runs of the same command (`100` = one busy core; initial default `100`). An idle worker always starts its first eligible job; additional concurrent jobs must fit the remaining budget, pass the macOS memory-pressure check, and satisfy optional `--min-free-gib` and `--max-load` setup thresholds. A job waiting only for CPU blocks smaller jobs from bypassing it after 30 seconds.
+- **Automatic pool.** Linked worktrees on the same client share a pool identified by client hostname and resolved Git common directory. Independent clones have separate pools. The worker prefers an idle slot last used by this worktree, reuses other idle slots, and creates one if needed. Queued jobs hold no slot.
+- **Private caches.** A slot owns its working directory and `OUTLOAD_CACHE`. Source files are refreshed and stale generated outputs and reports cleared before each command. Real `target` and `node_modules` directories and declared `preserve` paths can survive. For example, if only one slot is warm, a burst of four jobs may need three fresh dependency installs. Later jobs can reuse those slots until expiry. Always support an empty cache and validate dependencies before reuse across branches. Keep secrets out of caches.
+- **Shared resources.** Use `outload exec --lock simulator -- make test-ios` when a job needs exclusive access. The same name serializes all participating jobs on this worker account across repositories. Other jobs can pass a lock waiter. A lock does not select a workspace or transfer files. Ports, external services and files outside the workspace may still conflict. Prefer dynamic ports.
+- **Admission.** Even the first job waits when free disk space is below `--min-free-gib` (default 5) or macOS memory pressure is elevated or unreadable (unless configured with `--no-pause-on-memory-pressure`). Up to three jobs can start together. With at least three still running, the worker spaces additional starts by two seconds. There is no fixed concurrency limit. Running commands are never stopped by these checks.
+- **Observation.** `outload status --json` and `outload context --live --json` expose host CPU usage (a short sample, null if unavailable), memory pressure, disk space and active jobs. CPU usage is advisory. The scheduler records the latest wait reason (`lock`, `disk`, `memory`, `pacing`, or `dispatch` before its first decision). Use `stats --project` for historical queue time, wall time and CPU measurements. `measured_cpu` uses 100 units per busy core. Reduce concurrency inside commands if tests time out under contention.
 
 ### Outputs and macOS sessions
 
@@ -125,7 +142,7 @@ outload exec --preflight --json --output dist -- make build
 outload exec --json --output dist -- make build
 ```
 
-`--preflight` builds and discards the real input ZIP, queries the worker's current route, free capacity, queue/lane state, and recent transfer medians, and exits without submitting.
+`--preflight` builds and discards the real input ZIP, queries the worker's current route, live worker resources and active jobs, and recent transfer medians, and exits without submitting.
 
 Optional overrides in `~/.outload/network.toml` (or `$OUTLOAD_HOME/network.toml`) use MiB (defaults shown):
 
@@ -151,12 +168,13 @@ When a guard blocks a transfer, `outload` exits `75` with JSON `status: "deferre
 
 | Command | Behavior |
 | --- | --- |
-| `setup [options] HOST` | Install or update the worker and configure CPU budget, pressure thresholds, and retention TTLs. |
+| `setup [options] HOST` | Install or update the worker and configure startup guards and retention TTLs. |
 | `register HOST` | Save the default worker SSH alias on this client. |
-| `context [-P NAME] [--json]` | Resolve current project settings and personal guidance offline. |
+| `context [-P NAME] [--live] [--json]` | Resolve project settings and guidance offline. Add `--live` to query worker health. |
 | `exec [options] -- COMMAND [ARG ...]` | Snapshot the worktree, run a noninteractive command, print logs, and deliver outputs. |
 | `submit [options] -- COMMAND [ARG ...]` | Snapshot and submit asynchronously, printing the job ID. |
-| `status ID` | Show job state, worker, CPU reservation, timestamps, digest, and transfer details. |
+| `status [--host HOST] [--json]` | Show worker health, running jobs and queue reasons. |
+| `status ID` | Show job state, slot, lock, wait reason, timestamps, digest, and transfer details. |
 | `wait ID` | Wait for completion and return the task's exit code (`130` if cancelled). |
 | `logs ID` | Print combined stdout and stderr collected so far. |
 | `receive ID [NEW_DIR]` | Download, verify, and publish outputs (`--release` frees the worker copy afterwards). |
@@ -164,17 +182,19 @@ When a guard blocks a transfer, `outload` exits `75` with JSON `status: "deferre
 | `resume ID` | Check the original host and upload the saved input ZIP only if the job is missing. |
 | `cancel ID` | Cancel a queued job or terminate a running command's process group. |
 | `stats [TASK] [--project] [--limit N] [--host HOST]` | Report CPU, wall-time, and transfer summaries plus recent jobs as JSON (`TASK` filters by a recorded `task` label). |
-| `probe [--route \| --notary-profile NAME] [--host HOST]` | Inspect SSH endpoints, local routing interface, CPU budget, and macOS session/signing state. |
+| `probe [--route \| --notary-profile NAME] [--host HOST]` | Inspect SSH endpoints, local routing interface, logical CPU count, and macOS session/signing state. |
 | `gc [options] [--host HOST]` | Collect expired client and worker payloads (`--dry-run` previews reclaimable bytes). |
 
 ### Retention and garbage collection
 
 Client input ZIPs are removed once acceptance is confirmed; worker input ZIPs are removed when the job finishes. Abandoned client inputs and implicit temporary output directories expire after 3 days, while explicit `--dest` directories and job measurements are kept.
 
-Worker setup defaults to `--received-ttl 24h --unreceived-ttl 3d --workspace-ttl 14d --cache-ttl 14d` (`0` disables the corresponding expiry). Active or queued jobs protect their lane's workspace and cache.
+Worker setup defaults to `--received-ttl 24h --unreceived-ttl 3d --workspace-ttl 14d --cache-ttl 14d` (`0` disables the corresponding expiry). Each running job protects its workspace and cache.
 
-Both client and worker sweep automatically on use (at most once every five minutes). Run `outload gc` (`--client-only` or `--worker-only`) for immediate cleanup. Pass `--older-than AGE` (with units `s`, `m`, `h`, or `d`) to override payload age, adding `--include-unreceived` to also shorten grace for unreceived results or unsent inputs. To prune idle lanes, combine `--older-than AGE` with `--prune-workspaces` and/or `--prune-cache` (preview first with `--dry-run`).
+Both client and worker sweep automatically on use (at most once every five minutes). Run `outload gc` (`--client-only` or `--worker-only`) for immediate cleanup. Pass `--older-than AGE` (with units `s`, `m`, `h`, or `d`) to override payload age, adding `--include-unreceived` to also shorten grace for unreceived results or unsent inputs. To prune idle slots, combine `--older-than AGE` with `--prune-workspaces` and/or `--prune-cache` (preview first with `--dry-run`).
 
 ## Verification
 
-Run individual suites with Python 3.11+ (`tests/cpu.py`, `tests/probe.py`, `tests/exec.py`, `tests/archive.py`, `tests/gc.py`, `tests/network.py`, `tests/reports.py`, `tests/context.py`, `tests/secret_env.py`), plus `tests/policy.py` and `tests/acceptance.py` (both accept `--host HOST` to test across two Macs. Add `--configured` on `acceptance.py` to preserve the worker's current setup policy). See [design notes (日本語)](docs/design.md) and [transfer benchmark (日本語)](docs/transfer-benchmark.md).
+Run each `tests/*.py` file with Python 3.11+ to exercise isolated local workers. For a two-Mac check on an installed worker, run `python3 tests/acceptance.py --host HOST --configured` when the worker is quiet. This checks overlapping execution, cross-repository locks, repeat delivery and recovery from interrupted SSH transfers.
+
+Reserve other remote test modes for disposable workers. They run setup and can temporarily block new jobs for the entire account. See [design notes (日本語)](docs/design.md) and [transfer benchmark (日本語)](docs/transfer-benchmark.md).
