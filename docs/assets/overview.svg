@@ -1,65 +1,276 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-labelledby="title desc">
-  <title id="title">One worktree, two parallel checks</title>
-  <desc id="desc">The client submits test-api and test-ui before waiting. Each frozen input travels over SSH to a separate slot on the worker. Slots retain private caches. Logs and results return by job ID.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 504" width="960" height="504" role="img" aria-labelledby="title desc">
+  <title id="title">How outload runs worktree commands in parallel</title>
+  <desc id="desc">A client Mac checks live worker health and submits two jobs from the my-app worktree (a build declaring --output dist and an iOS test holding --lock sim) plus one job from other-repo sharing --lock sim. Both my-app jobs run simultaneously in slot 1 and slot 2 of the my-app repository pool, while other-repo waits in the queue only until --lock sim is free. Callers collect status, logs, and declared outputs by job ID.</desc>
   <style>
-    text {font: 14px -apple-system, BlinkMacSystemFont, Helvetica, sans-serif; fill:#c3d2e4}
-    .head {font-size:17px; font-weight:600; fill:#f5f9ff}
-    .small {font-size:12px; fill:#9aafc7}
-    .code {font:13px Menlo, Consolas, monospace}
-    .api {fill:#62e4c4} .ui {fill:#a8b8ff}
-    .panel {fill:#122138; stroke:#2a405a}
-    .row {fill:#0a1628; stroke:#253a54}
-    .wire {fill:none;stroke-width:1.6;stroke-dasharray:5 5}
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e2e8f0; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .muted { fill: #94a3b8; }
+    .dim { fill: #64748b; }
+    .h { font-size: 15px; font-weight: 600; }
+    .s { font-size: 12px; }
+    .xs { font-size: 11px; }
+    .a { fill: #fbbf24; } .b { fill: #60a5fa; } .c { fill: #c084fc; } .ok { fill: #34d399; }
+    .grow { transform-box: fill-box; transform-origin: left center; }
+    .flow { stroke-dasharray: 6 6; }
+
     @media (prefers-reduced-motion: no-preference) {
-      .wire {animation:send 1s linear infinite}
-      .back {animation-direction:reverse}
-      .progress {transform-box:fill-box;transform-origin:left;animation:run 7s infinite}
-      .second {animation-name:run2}
-      .return {animation:collect 7s infinite}
+      .anim { animation-duration: 12s; animation-iteration-count: infinite; animation-timing-function: ease-in-out; }
+      .flow { animation: flow 0.8s linear infinite; }
+
+      #flashA { animation-name: flashA; } #flashB { animation-name: flashB; } #flashC { animation-name: flashC; }
+      #sshOut { animation-name: sshOut; } #sshBack { animation-name: sshBack; }
+      #jobA { animation-name: jobA; } #jobB { animation-name: jobB; } #jobC { animation-name: jobC; }
+      #keep { animation-name: keep; }
+
+      #lockFree { animation-name: lockFree; } #lockB { animation-name: lockB; } #lockC { animation-name: lockC; }
+      #qEmpty { animation-name: qEmpty; } #qWait { animation-name: qWait; }
+
+      #idleA { animation-name: idleA; } #idleB { animation-name: idleB; } #idleC { animation-name: idleC; }
+      #pA { animation-name: pA; } #pB { animation-name: pB; } #pC { animation-name: pC; }
+      #rA { animation-name: rA; } #dA { animation-name: dA; }
+      #rB { animation-name: rB; } #dB { animation-name: dB; }
+      #rC { animation-name: rC; } #dC { animation-name: dC; }
+
+      #retB { animation-name: retB; } #retA { animation-name: retA; } #retC { animation-name: retC; }
+      #oIdle { animation-name: oIdle; } #oB { animation-name: oB; } #oA { animation-name: oA; } #oC { animation-name: oC; }
+      #st1 { animation-name: st1; } #st2 { animation-name: st2; } #st3 { animation-name: st3; } #st4 { animation-name: st4; }
     }
-    @keyframes send {to {stroke-dashoffset:-20}}
-    @keyframes run {0%,12% {transform:scaleX(0)} 65%,94% {transform:scaleX(1)} 100% {transform:scaleX(0)}}
-    @keyframes run2 {0%,18% {transform:scaleX(0)} 76%,94% {transform:scaleX(1)} 100% {transform:scaleX(0)}}
-    @keyframes collect {0%,67%,100% {opacity:.4} 78%,94% {opacity:1}}
+
+    @keyframes flow { to { stroke-dashoffset: -12; } }
+
+    /* 1. Freeze inputs and submit together over SSH */
+    @keyframes flashA { 0% { opacity: 0 } 2% { opacity: 1 } 5.5%,100% { opacity: 0 } }
+    @keyframes flashB { 0%,2% { opacity: 0 } 3.5% { opacity: 1 } 7%,100% { opacity: 0 } }
+    @keyframes flashC { 0%,6.5% { opacity: 0 } 8% { opacity: 1 } 11.5%,100% { opacity: 0 } }
+    @keyframes sshOut { 0%,2% { opacity: 0 } 4%,15% { opacity: 1 } 18%,100% { opacity: 0 } }
+    @keyframes sshBack { 0%,39% { opacity: 0 } 41%,45% { opacity: 1 } 47%,58% { opacity: 0 } 60%,64% { opacity: 1 } 66%,72% { opacity: 0 } 74%,78% { opacity: 1 } 80%,100% { opacity: 0 } }
+
+    @keyframes jobA {
+      0% { opacity: 0; transform: translate(118px,133px) }
+      2%,3% { opacity: 1; transform: translate(118px,133px) }
+      8% { opacity: 0; transform: translate(290px,143px) }
+      8.5% { opacity: 0; transform: translate(456px,266px) }
+      11.5%,96% { opacity: 1; transform: translate(488px,266px) }
+      99%,100% { opacity: 0; transform: translate(488px,266px) }
+    }
+    @keyframes jobB {
+      0%,2% { opacity: 0; transform: translate(118px,164px) }
+      3.5%,4.5% { opacity: 1; transform: translate(118px,164px) }
+      9.5% { opacity: 0; transform: translate(290px,148px) }
+      10% { opacity: 0; transform: translate(456px,314px) }
+      13.5%,96% { opacity: 1; transform: translate(488px,314px) }
+      99%,100% { opacity: 0; transform: translate(488px,314px) }
+    }
+    @keyframes jobC {
+      0%,6.5% { opacity: 0; transform: translate(118px,229px) }
+      8%,9% { opacity: 1; transform: translate(118px,229px) }
+      14% { opacity: 0; transform: translate(290px,154px) }
+      14.5% { opacity: 0; transform: translate(412px,196px) }
+      18%,39% { opacity: 1; transform: translate(436px,196px) }
+      41% { opacity: 0; transform: translate(436px,196px) }
+      41.5% { opacity: 0; transform: translate(456px,362px) }
+      45%,96% { opacity: 1; transform: translate(488px,362px) }
+      99%,100% { opacity: 0; transform: translate(488px,362px) }
+    }
+    @keyframes keep { 0%,14% { opacity: 0 } 16%,95% { opacity: 1 } 98%,100% { opacity: 0 } }
+
+    /* 2. Live lock state and queue reason */
+    @keyframes lockFree { 0%,13% { opacity: 1 } 14.5%,72.5% { opacity: 0 } 74%,100% { opacity: 1 } }
+    @keyframes lockB { 0%,13% { opacity: 0 } 14.5%,37.5% { opacity: 1 } 39%,100% { opacity: 0 } }
+    @keyframes lockC { 0%,42% { opacity: 0 } 44%,71.5% { opacity: 1 } 73%,100% { opacity: 0 } }
+    @keyframes qEmpty { 0%,15% { opacity: 1 } 16.5%,41.5% { opacity: 0 } 43.5%,100% { opacity: 1 } }
+    @keyframes qWait { 0%,17% { opacity: 0 } 19%,39% { opacity: 1 } 41%,100% { opacity: 0 } }
+
+    /* 3. Repository pool slots: my-app slots 1 and 2 run in parallel */
+    @keyframes idleA { 0%,9% { opacity: 1 } 11%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
+    @keyframes idleB { 0%,11% { opacity: 1 } 13%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
+    @keyframes idleC { 0%,41.5% { opacity: 1 } 44%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
+    @keyframes pA { 0%,11.4% { opacity: 0; transform: scaleX(0) } 11.5% { opacity: 1; transform: scaleX(0) } 57%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
+    @keyframes pB { 0%,13.4% { opacity: 0; transform: scaleX(0) } 13.5% { opacity: 1; transform: scaleX(0) } 37%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
+    @keyframes pC { 0%,44.9% { opacity: 0; transform: scaleX(0) } 45% { opacity: 1; transform: scaleX(0) } 71%,96% { opacity: 1; transform: scaleX(1) } 99%,100% { opacity: 0; transform: scaleX(1) } }
+    @keyframes rA { 0%,11.4% { opacity: 0 } 11.5%,57.9% { opacity: 1 } 58%,100% { opacity: 0 } }
+    @keyframes dA { 0%,57.9% { opacity: 0 } 58%,96% { opacity: 1 } 99%,100% { opacity: 0 } }
+    @keyframes rB { 0%,13.4% { opacity: 0 } 13.5%,37.9% { opacity: 1 } 38%,100% { opacity: 0 } }
+    @keyframes dB { 0%,37.9% { opacity: 0 } 38%,96% { opacity: 1 } 99%,100% { opacity: 0 } }
+    @keyframes rC { 0%,44.9% { opacity: 0 } 45%,71.9% { opacity: 1 } 72%,100% { opacity: 0 } }
+    @keyframes dC { 0%,71.9% { opacity: 0 } 72%,96% { opacity: 1 } 99%,100% { opacity: 0 } }
+
+    /* 4. Return logs (and declared outputs) by job ID */
+    @keyframes retB { 0%,40% { opacity: 0; transform: translate(336px,356px) } 41% { opacity: 1; transform: translate(336px,356px) } 45% { opacity: 1; transform: translate(210px,344px) } 46%,100% { opacity: 0; transform: translate(210px,344px) } }
+    @keyframes retA { 0%,59% { opacity: 0; transform: translate(336px,356px) } 60% { opacity: 1; transform: translate(336px,356px) } 64% { opacity: 1; transform: translate(210px,368px) } 65%,100% { opacity: 0; transform: translate(210px,368px) } }
+    @keyframes retC { 0%,73% { opacity: 0; transform: translate(336px,356px) } 74% { opacity: 1; transform: translate(336px,356px) } 78% { opacity: 1; transform: translate(210px,392px) } 79%,100% { opacity: 0; transform: translate(210px,392px) } }
+    @keyframes oIdle { 0%,43% { opacity: 1 } 45%,97% { opacity: 0 } 99%,100% { opacity: 1 } }
+    @keyframes oB { 0%,44% { opacity: 0 } 46%,96% { opacity: 1 } 99%,100% { opacity: 0 } }
+    @keyframes oA { 0%,63% { opacity: 0 } 65%,96% { opacity: 1 } 99%,100% { opacity: 0 } }
+    @keyframes oC { 0%,77% { opacity: 0 } 79%,96% { opacity: 1 } 99%,100% { opacity: 0 } }
+
+    /* Bottom step indicators */
+    @keyframes st1 { 0%,12% { opacity: 1 } 14%,98% { opacity: 0 } 100% { opacity: 1 } }
+    @keyframes st2 { 0%,12% { opacity: 0 } 14%,37% { opacity: 1 } 39%,100% { opacity: 0 } }
+    @keyframes st3 { 0%,37% { opacity: 0 } 39%,56% { opacity: 1 } 58%,100% { opacity: 0 } }
+    @keyframes st4 { 0%,56% { opacity: 0 } 58%,96% { opacity: 1 } 98%,100% { opacity: 0 } }
   </style>
-  <rect x="1" y="1" width="958" height="418" rx="20" fill="#081322" stroke="#243951"/>
-  <text x="30" y="45" class="head" style="font-size:24px">One worktree, two parallel checks</text>
-  <rect x="28" y="71" width="366" height="287" rx="14" class="panel"/>
-  <rect x="536" y="71" width="396" height="287" rx="14" class="panel"/>
-  <text x="48" y="104" class="head">Client Mac</text>
-  <text x="48" y="128">Submit both jobs before waiting</text>
-  <text x="556" y="104" class="head">Worker Mac</text>
-  <text x="556" y="128">Automatic workspace pool</text>
-  <g transform="translate(0 147)">
-    <rect x="48" width="326" height="63" rx="8" class="row"/>
-    <text x="64" y="25" class="code api">outload submit -- make test-api</text>
-    <text x="64" y="46" class="small">Job A · frozen input</text>
-    <path d="M387 31 H540" class="wire" stroke="#62e4c4"/>
-    <path d="M547 31l-9 -5v10z" class="api"/>
-    <rect x="556" width="356" height="63" rx="8" class="row"/>
-    <text x="572" y="25" class="code api">Slot 1 · test-api</text>
-    <text x="895" y="25" text-anchor="end" class="small">Private cache</text>
-    <rect x="572" y="41" width="323" height="6" rx="3" fill="#263952"/>
-    <rect x="572" y="41" width="323" height="6" rx="3" class="api progress"/>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="503" rx="18" fill="#0b1220" stroke="#1e293b"/>
+  <text x="24" y="38" style="font-size:22px;font-weight:700">outload</text>
+  <text x="120" y="38" class="muted" style="font-size:14.5px">Offload Git worktree commands over SSH. Independent checks run in parallel.</text>
+
+  <!-- Client Mac -->
+  <rect x="24" y="60" width="284" height="384" rx="14" fill="#111a2e" stroke="#243250"/>
+  <g transform="translate(42 75)" fill="none" stroke="#94a3b8" stroke-width="1.6">
+    <rect x="2" y="1" width="18" height="12" rx="2"/><path d="M0 16 H22"/>
   </g>
-  <text x="465" y="203" text-anchor="middle" class="small">SSH</text>
-  <g transform="translate(0 222)">
-    <rect x="48" width="326" height="63" rx="8" class="row"/>
-    <text x="64" y="25" class="code ui">outload submit -- make test-ui</text>
-    <text x="64" y="46" class="small">Job B · frozen input</text>
-    <path d="M387 31 H540" class="wire" stroke="#a8b8ff"/>
-    <path d="M547 31l-9 -5v10z" class="ui"/>
-    <rect x="556" width="356" height="63" rx="8" class="row"/>
-    <text x="572" y="25" class="code ui">Slot 2 · test-ui</text>
-    <text x="895" y="25" text-anchor="end" class="small">Private cache</text>
-    <rect x="572" y="41" width="323" height="6" rx="3" fill="#263952"/>
-    <rect x="572" y="41" width="323" height="6" rx="3" class="ui progress second"/>
+  <text x="72" y="89" class="h">Client Mac</text>
+  <text x="158" y="89" class="xs dim">where you work</text>
+
+  <!-- Single worktree submitting 2 parallel jobs -->
+  <rect x="40" y="104" width="252" height="94" rx="10" fill="#162036" stroke="#2c3e5e"/>
+  <text x="52" y="123" class="s" style="font-weight:600">my-app</text>
+  <text x="280" y="123" class="xs muted" text-anchor="end">one worktree · 2 submits</text>
+
+  <rect x="50" y="132" width="232" height="26" rx="6" fill="#101829" stroke="#4a3816"/>
+  <text x="58" y="149" class="mono xs"><tspan class="a">submit</tspan> --output dist -- build</text>
+  <rect id="flashA" class="anim" x="50" y="132" width="232" height="26" rx="6" fill="#fbbf24" fill-opacity="0.14" stroke="#fbbf24" stroke-width="1.8" opacity="0"/>
+
+  <rect x="50" y="164" width="232" height="26" rx="6" fill="#101829" stroke="#1e3a66"/>
+  <text x="58" y="181" class="mono xs"><tspan class="b">submit</tspan> --lock sim -- test-ios</text>
+  <rect id="flashB" class="anim" x="50" y="164" width="232" height="26" rx="6" fill="#60a5fa" fill-opacity="0.14" stroke="#60a5fa" stroke-width="1.8" opacity="0"/>
+
+  <!-- Second repository sharing the named simulator lock -->
+  <rect x="40" y="208" width="252" height="56" rx="10" fill="#162036" stroke="#362454"/>
+  <text x="52" y="226" class="s" style="font-weight:600">other-repo</text>
+  <text x="280" y="226" class="xs dim" text-anchor="end">worktree</text>
+  <rect x="50" y="232" width="232" height="25" rx="6" fill="#101829" stroke="#3f2763"/>
+  <text x="58" y="249" class="mono xs"><tspan class="c">submit</tspan> --lock sim -- ui-sim</text>
+  <rect id="flashC" class="anim" x="50" y="232" width="232" height="25" rx="6" fill="#c084fc" fill-opacity="0.14" stroke="#c084fc" stroke-width="1.8" opacity="0"/>
+
+  <g id="keep" class="anim">
+    <rect x="40" y="274" width="252" height="26" rx="13" fill="#0f2e26" stroke="#1f6f55"/>
+    <text x="166" y="291" class="xs ok" text-anchor="middle">✎ inputs frozen · keep editing, go offline</text>
   </g>
-  <text x="48" y="327">Collect logs and outputs by job ID</text>
-  <g class="return">
-    <path d="M388 322H543" class="wire back" stroke="#bdd1e9"/>
-    <path d="M381 322l9 -5v10z" fill="#bdd1e9"/>
+
+  <rect x="40" y="310" width="252" height="118" rx="10" fill="#162036" stroke="#243250"/>
+  <text x="54" y="331" class="s" style="font-weight:600">Logs &amp; outputs</text>
+  <text x="278" y="331" class="xs dim" text-anchor="end">wait · logs · receive</text>
+  <text id="oIdle" class="anim xs dim" x="54" y="358">Collect logs &amp; declared outputs by ID</text>
+  <g class="mono xs">
+    <text id="oB" class="anim" x="54" y="357" opacity="0"><tspan class="b">my-app</tspan> test-ios · logs <tspan class="ok">✓</tspan></text>
+    <text id="oA" class="anim" x="54" y="380" opacity="0"><tspan class="a">my-app</tspan> build · logs + dist <tspan class="ok">✓</tspan></text>
+    <text id="oC" class="anim" x="54" y="403" opacity="0"><tspan class="c">other-repo</tspan> ui-sim · logs <tspan class="ok">✓</tspan></text>
   </g>
-  <text x="556" y="327">Keep each slot ready for reuse</text>
-  <text x="32" y="394">Use <tspan class="code" fill="#fff">--lock NAME</tspan> only when jobs need exclusive access to a shared resource.</text>
+
+  <!-- SSH transport -->
+  <text x="357" y="138" class="xs muted" text-anchor="middle">SSH</text>
+  <path class="flow" d="M314 156 H398" stroke="#475569" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path id="sshOut" class="anim" d="M314 156 H392" stroke="#60a5fa" stroke-width="2" fill="none" opacity="0"/>
+  <text x="357" y="176" class="xs dim" text-anchor="middle">status · submit</text>
+
+  <path class="flow" d="M400 366 H316" stroke="#475569" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path id="sshBack" class="anim" d="M400 366 H322" stroke="#34d399" stroke-width="2" fill="none" opacity="0"/>
+  <text x="357" y="388" class="xs dim" text-anchor="middle">logs &amp; outputs</text>
+
+  <!-- Worker Mac -->
+  <rect x="406" y="60" width="530" height="384" rx="14" fill="#111a2e" stroke="#243250"/>
+  <g transform="translate(426 73)" fill="none" stroke="#94a3b8" stroke-width="1.6">
+    <rect x="1" y="1" width="20" height="13" rx="2"/><path d="M8 18 H14 M11 14 V18"/>
+  </g>
+  <text x="456" y="89" class="h">Worker Mac</text>
+  <text x="548" y="89" class="xs dim">OS schedules CPU · no manual CPU budget</text>
+
+  <text x="426" y="116" class="xs muted">Live health &amp; admission (outload status / context --live)</text>
+  <rect x="426" y="124" width="490" height="34" rx="8" fill="#0d1526" stroke="#243250"/>
+  <g class="xs">
+    <text x="438" y="145" class="ok">✓ CPU 16 cores</text>
+    <text x="544" y="145" class="ok">✓ Memory normal</text>
+    <text x="664" y="145" class="ok">✓ Disk free</text>
+    <text x="752" y="145" class="mono muted">--lock sim:</text>
+    <text id="lockFree" x="904" y="145" class="anim mono dim" text-anchor="end" opacity="0">free</text>
+    <text id="lockB" x="904" y="145" class="anim mono b" text-anchor="end">my-app</text>
+    <text id="lockC" x="904" y="145" class="anim mono c" text-anchor="end" opacity="0">other-repo</text>
+  </g>
+
+  <text x="426" y="180" class="xs muted">Queue</text>
+  <rect x="426" y="188" width="490" height="40" rx="9" fill="#0d1526" stroke="#243250" stroke-dasharray="4 4"/>
+  <text id="qEmpty" class="anim xs dim" x="438" y="212" opacity="0">empty — independent jobs start immediately</text>
+  <text id="qWait" class="anim xs c" x="610" y="212">queued/lock · waiting for --lock sim</text>
+
+  <text x="426" y="250" class="xs muted">Repository workspace pools · isolated tree &amp; private cache per slot</text>
+  <g>
+    <rect x="426" y="258" width="490" height="40" rx="9" fill="#0d1526" stroke="#243250"/>
+    <text class="mono xs dim" x="438" y="282">slot 1</text>
+    <text id="idleA" class="anim mono xs dim" x="492" y="282" opacity="0">my-app pool · cached</text>
+    <rect x="656" y="274" width="182" height="8" rx="4" fill="#1e293b"/>
+    <rect id="pA" class="anim grow" x="656" y="274" width="182" height="8" rx="4" fill="#fbbf24"/>
+    <text id="rA" class="anim xs muted" x="904" y="282" text-anchor="end">running</text>
+    <text id="dA" class="anim xs ok" x="904" y="282" text-anchor="end" opacity="0">done ✓</text>
+
+    <rect x="426" y="306" width="490" height="40" rx="9" fill="#0d1526" stroke="#243250"/>
+    <text class="mono xs dim" x="438" y="330">slot 2</text>
+    <text id="idleB" class="anim mono xs dim" x="492" y="330" opacity="0">my-app pool · cached</text>
+    <rect x="656" y="322" width="182" height="8" rx="4" fill="#1e293b"/>
+    <rect id="pB" class="anim grow" x="656" y="322" width="182" height="8" rx="4" fill="#60a5fa"/>
+    <text id="rB" class="anim xs muted" x="904" y="330" text-anchor="end">running</text>
+    <text id="dB" class="anim xs ok" x="904" y="330" text-anchor="end" opacity="0">done ✓</text>
+
+    <rect x="426" y="354" width="490" height="40" rx="9" fill="#0d1526" stroke="#243250"/>
+    <text class="mono xs dim" x="438" y="378">slot 1</text>
+    <text id="idleC" class="anim mono xs dim" x="492" y="378">other-repo pool · cached</text>
+    <rect x="656" y="370" width="182" height="8" rx="4" fill="#1e293b"/>
+    <rect id="pC" class="anim grow" x="656" y="370" width="182" height="8" rx="4" fill="#c084fc" opacity="0"/>
+    <text id="rC" class="anim xs muted" x="904" y="378" text-anchor="end" opacity="0">running</text>
+    <text id="dC" class="anim xs ok" x="904" y="378" text-anchor="end" opacity="0">done ✓</text>
+  </g>
+  <text x="426" y="422" class="xs dim">Two jobs from my-app run concurrently in its repo pool. Only jobs sharing --lock sim wait.</text>
+
+  <!-- Moving job cards (static default shows parallel execution + lock wait) -->
+  <g class="mono xs">
+    <g id="jobA" class="anim" transform="translate(488 266)">
+      <rect width="156" height="24" rx="6" fill="#2a2312" stroke="#fbbf24"/>
+      <text x="10" y="16"><tspan class="a">my-app</tspan> build</text>
+    </g>
+    <g id="jobB" class="anim" transform="translate(488 314)">
+      <rect width="156" height="24" rx="6" fill="#132238" stroke="#60a5fa"/>
+      <text x="10" y="16"><tspan class="b">my-app</tspan> test-ios</text>
+    </g>
+    <g id="jobC" class="anim" transform="translate(436 196)">
+      <rect width="160" height="24" rx="6" fill="#26183d" stroke="#c084fc"/>
+      <text x="10" y="16"><tspan class="c">other-repo</tspan> ui-sim</text>
+    </g>
+    <g id="retB" class="anim" opacity="0">
+      <rect width="70" height="20" rx="10" fill="#0f2e26" stroke="#34d399"/>
+      <text x="35" y="14" text-anchor="middle" class="ok">logs</text>
+    </g>
+    <g id="retA" class="anim" opacity="0">
+      <rect width="70" height="20" rx="10" fill="#0f2e26" stroke="#34d399"/>
+      <text x="35" y="14" text-anchor="middle" class="ok">logs+out</text>
+    </g>
+    <g id="retC" class="anim" opacity="0">
+      <rect width="70" height="20" rx="10" fill="#0f2e26" stroke="#34d399"/>
+      <text x="35" y="14" text-anchor="middle" class="ok">logs</text>
+    </g>
+  </g>
+
+  <!-- 4-step sequence -->
+  <g class="s" text-anchor="middle">
+    <rect x="24" y="458" width="222" height="28" rx="14" fill="#111a2e" stroke="#243250"/>
+    <rect id="st1" class="anim" x="24" y="458" width="222" height="28" rx="14" fill="#1d3a66" stroke="#60a5fa" opacity="0"/>
+    <text x="135" y="477">1  Check &amp; submit together</text>
+
+    <rect x="254" y="458" width="222" height="28" rx="14" fill="#111a2e" stroke="#243250"/>
+    <rect id="st2" class="anim" x="254" y="458" width="222" height="28" rx="14" fill="#1d3a66" stroke="#60a5fa"/>
+    <text x="365" y="477">2  Parallel slots in repo pool</text>
+
+    <rect x="484" y="458" width="222" height="28" rx="14" fill="#111a2e" stroke="#243250"/>
+    <rect id="st3" class="anim" x="484" y="458" width="222" height="28" rx="14" fill="#1d3a66" stroke="#60a5fa" opacity="0"/>
+    <text x="595" y="477">3  Serialize only --lock</text>
+
+    <rect x="714" y="458" width="222" height="28" rx="14" fill="#111a2e" stroke="#243250"/>
+    <rect id="st4" class="anim" x="714" y="458" width="222" height="28" rx="14" fill="#1d3a66" stroke="#60a5fa" opacity="0"/>
+    <text x="825" y="477">4  Collect logs &amp; outputs</text>
+  </g>
 </svg>

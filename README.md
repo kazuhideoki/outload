@@ -2,7 +2,7 @@
 
 Run Git worktree commands on another Mac over SSH. Independent jobs run in parallel, including jobs from the same worktree. Each job gets exclusive use of a cached workspace. Inputs are frozen locally before upload, so you can keep editing, disconnect after acceptance, or collect outputs later.
 
-![Two jobs from one worktree run in parallel in separate cached workspaces on a worker Mac. Results return by job ID.](docs/assets/overview.svg)
+![outload overview: check live worker health with outload status, submit two jobs from one worktree that run concurrently in separate cached slots of its repository pool on a worker Mac while another repository's job sharing --lock waits only for that lock, then collect logs and declared outputs by job ID](docs/assets/overview.svg)
 
 ## Quick start
 
@@ -23,7 +23,7 @@ outload stats --project
 
 ## Usage
 
-Prefix noninteractive commands with `outload exec --`. Keep single tests and quick lints local. Offload full test suites, clean builds, headless browser checks, and other jobs that compete across worktrees. Keep device-specific work (installation, manual UI checks, measurements on attached hardware) on the target Mac.
+Prefix noninteractive commands with `outload exec --`. Keep single tests and quick lints local. Offload full test suites, clean builds, headless browser checks, and parallel verification shards that would otherwise tax your local Mac. Keep device-specific work (installation, manual UI checks, measurements on attached hardware) on the target Mac.
 
 ```sh
 outload exec -- cargo test --workspace
@@ -38,7 +38,7 @@ If a connection drops, follow the diagnostic instead of re-running blindly: reru
 
 ### Running independent checks
 
-Check `outload status` before splitting a large suite. Submit independent checks **before waiting for any of them**. Each submission freezes its own input. Keep the source unchanged during submission if the checks must cover the same revision.
+Check `outload status` (or `outload context --live`) to see live worker CPU usage, memory pressure, free disk space, and any queued jobs before deciding whether to offload or how wide to split a large suite. Submit independent checks **before waiting for any of them**. Each submission freezes its own input. Keep the source unchanged during submission if the checks must cover the same revision.
 
 ```sh
 api=$(outload submit -- make test-api)
@@ -65,7 +65,7 @@ preserve = [".work/compiler-cache"]
 
 ### Personal settings, profiles and scripts
 
-Run `outload context` in any worktree to see the worker alias, applicable paths, available profiles, helpers and personal guide. The shared execution guide comes before personal advice. JSON separates `execution_guide` and the personal `guide`. This works offline, without a registered host or a project config. Use `outload context -P e2e --json` to inspect one resolved profile. The `directory` field points to a personal directory under `$OUTLOAD_HOME/projects/` (default `~/.outload/projects/`). Linked worktrees share it via their resolved Git common directory. Independent clones have separate directories.
+Run `outload context` in any worktree to see the worker alias, applicable paths, available profiles, helpers and personal guide. The shared execution guide comes before personal advice. JSON separates `execution_guide` and the personal `guide`. This works offline, without a registered host or a project config; add `--live` (optionally with `--host HOST`) to include live worker health and active jobs in the same call. Use `outload context -P e2e --json` to inspect one resolved profile. The `directory` field points to a personal directory under `$OUTLOAD_HOME/projects/` (default `~/.outload/projects/`). Linked worktrees share it via their resolved Git common directory. Independent clones have separate directories.
 
 To get started, create that directory and add any of these optional files there. No changes to the target repository are required.
 
